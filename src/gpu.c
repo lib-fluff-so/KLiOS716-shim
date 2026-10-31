@@ -154,6 +154,14 @@ typedef unsigned long u64;
 #define PROT_STEP2_1_MASK        (1u << 7)
 #define PROT_STEP2_1_ACK_MASK    (1u << 7)
 
+/*
+ * INFRA_MFG_SLAVE_GALS_CTRL.  Bit 9 disables routing GPU traffic through the
+ * ACP (Accelerator Coherency Port); the ACP path is broken and must be turned
+ * off or the job manager reports DATA_INVALID_FAULT.
+ */
+#define INFRA_MFG_SLAVE_GALS_CTRL 0x290u
+#define DIS_MFG2ACP_BIT          9u
+
 #define TOPCK_CLK_CFG_4          0x050u
 #define TOPCK_CLK_CFG_4_SET      0x054u
 #define TOPCK_CLK_CFG_4_CLR      0x058u
@@ -404,6 +412,25 @@ static void mfg1_clear_protection(void)
               (u64)rd32(gpu.infracfg_ao + INFRA_TOPAXI_PROTECTSTA1),
               (u64)rd32(gpu.infracfg_ao + INFRA_TOPAXI_PROTECTSTA1_1),
               (u64)rd32(gpu.infracfg_ao + INFRA_TOPAXI_PROTECTSTA1_2));
+}
+
+/*
+ * MediaTek routes GPU traffic through the "ACP" (Accelerator Coherency Port)
+ * by default.  The ACP path is experimental and broken, so GPU memory traffic
+ * comes back incoherent and the job manager faults with DATA_INVALID_FAULT
+ * ("data received is not within spec") on every job, even a null job.
+ *
+ * The downstream MT6789 gpufreq driver (__gpufreq_init_acp) and the MT8192
+ * ChromeOS kbase fix both set INFRA_MFG_SLAVE_GALS_CTRL bit 9 to disable it.
+ * Same register (infracfg_ao + 0x290) and bit on MT6789.
+ */
+static void gpu_disable_acp(void)
+{
+    u32 val = rd32(gpu.infracfg_ao + INFRA_MFG_SLAVE_GALS_CTRL);
+    wr32(gpu.infracfg_ao + INFRA_MFG_SLAVE_GALS_CTRL,
+         val | (1u << DIS_MFG2ACP_BIT));
+    shim_logf("GPU: ACP disabled INFRA_CTL=%x",
+              (u64)rd32(gpu.infracfg_ao + INFRA_MFG_SLAVE_GALS_CTRL));
 }
 
 static int mfg_ref_clock_on(void)
@@ -1139,6 +1166,8 @@ int gpu_bringup(const fdt_u8 *dtb, u32 dtb_size)
         shim_logf("GPU: power/clock sequence failed rc=%d", (u64)(-rc));
         return rc;
     }
+
+    gpu_disable_acp();
 
     rc = gpu_soft_reset();
     if (rc) return rc;
