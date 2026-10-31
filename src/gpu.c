@@ -241,6 +241,40 @@ static int gpu_ready;
 static u64 page_tables[4][512] __attribute__((aligned(GPU_PAGE_SIZE)));
 static u64 gpu_scratch[512] __attribute__((aligned(GPU_PAGE_SIZE)));
 
+/*
+ * Render-target test arenas.  They sit above the shim image and below the
+ * live DTB (0x47c80000); the DTB memory map lists no reservation in
+ * 0x40000000..0x48000000, so this is plain free RAM.  Both ranges are
+ * identity-mapped by mmu_init().
+ */
+#define FB_TEST_BASE       0x40200000UL
+#define FB_TEST_W          512u
+#define FB_TEST_H          512u
+#define FB_TEST_STRIDE     (FB_TEST_W * 4u)
+#define FB_TEST_BYTES      ((u64)FB_TEST_STRIDE * FB_TEST_H)
+#define FB_TEST_TILE_SHIFT 4u
+#define FB_TEST_TILES_X    (FB_TEST_W >> FB_TEST_TILE_SHIFT)
+#define FB_TEST_TILES_Y    (FB_TEST_H >> FB_TEST_TILE_SHIFT)
+/* Shader-space RGBA; linear RGBA8 + BGRA swizzle stores 0xFF3366CC.
+ * The RT clear field holds this single packed RGBA8 value replicated in all
+ * four words (see pan_pack_color()/pan_pack_color_32()). */
+#define FB_TEST_R          0x33u
+#define FB_TEST_G          0x66u
+#define FB_TEST_B          0xCCu
+#define FB_TEST_A          0xFFu
+#define FB_TEST_CLEAR      (FB_TEST_R | (FB_TEST_G << 8) | (FB_TEST_B << 16) | \
+                            (FB_TEST_A << 24))
+
+#define TILER_HEAP_BASE    0x40400000UL
+#define TILER_HEAP_SIZE    0x00200000UL
+
+/* Descriptor slots inside gpu_scratch (identity-mapped with the image). */
+#define DESC_FRAG          0x000u   /* fragment job, 64 B, 128-aligned */
+#define DESC_FBD           0x100u   /* framebuffer descriptor, 128 B */
+#define DESC_RT            0x180u   /* render target, 64 B */
+#define DESC_HEAP          0x200u   /* tiler heap descriptor, 32 B */
+#define DESC_TCTX          0x240u   /* tiler context, 192 B, 64-aligned */
+
 static inline u32 rd32(u64 addr)
 {
     u32 value = *(volatile u32 *)addr;
@@ -803,6 +837,8 @@ static int mmu_init(void)
 
     mmu_clear();
     mmu_map_range(image_base, image_base + image_size, 1);
+    mmu_map_range(FB_TEST_BASE, FB_TEST_BASE + FB_TEST_BYTES, 1);
+    mmu_map_range(TILER_HEAP_BASE, TILER_HEAP_BASE + TILER_HEAP_SIZE, 1);
     cache_clean_invalidate((u64)page_tables[0], sizeof(page_tables));
 
     shim_logf("GPU: page tables PGD=%x PUD=%x PMD=%x PTE=%x scratch=%x",
@@ -1009,6 +1045,129 @@ static void gpu_run_case(const struct job_case *c, struct job_result *r)
     r->readback = wv_target;
 }
 
+/*
+ * First 3D-pipeline job: a fragment job with no geometry.  The tiler heap is
+ * empty, so no polygon is rasterised; the render target is still cleared from
+ * the descriptor's clear colour and written back to memory.  This exercises
+ * the fragment job, the framebuffer descriptor, the render-target descriptor
+ * and a linear BGRA8 target - everything the tiler+shader triangle needs.
+ */
+static void gpu_fragment_clear(void)
+{
+    u32 *const frag = (u32 *)((u8 *)gpu_scratch + DESC_FRAG);
+    u32 *const fbd = (u32 *)((u8 *)gpu_scratch + DESC_FBD);
+    u32 *const rt = (u32 *)((u8 *)gpu_scratch + DESC_RT);
+    u32 *const heap = (u32 *)((u8 *)gpu_scratch + DESC_HEAP);
+    u32 *const tctx = (u32 *)((u8 *)gpu_scratch + DESC_TCTX);
+    const u64 frag_a = (u64)frag;
+    const u64 fbd_a = (u64)fbd | 1u;   /* bit 0: FBD present */
+    const u64 heap_a = (u64)heap;
+    const u64 tctx_a = (u64)tctx;
+
+    if (gpu_reset_for_test()) {
+        shim_logf("GPU: FBCLEAR reset failed");
+        return;
+    }
+
+    for (u32 i = 0; i < 16u; i++) frag[i] = 0;
+    for (u32 i = 0; i < 32u; i++) fbd[i] = 0;
+    for (u32 i = 0; i < 16u; i++) rt[i] = 0;
+    for (u32 i = 0; i < 8u; i++) heap[i] = 0;
+    for (u32 i = 0; i < 48u; i++) tctx[i] = 0;
+
+    /* Fragment job header + payload (genxml v9 "Fragment Job"). */
+    frag[4] = (9u << 1) | (1u << 16);                 /* type 9, index 1 */
+    frag[8] = 0;                                      /* bound min 0,0 */
+    frag[9] = (FB_TEST_TILES_X - 1u) |
+              ((FB_TEST_TILES_Y - 1u) << 16);         /* bound max, tiles */
+    frag[10] = (u32)fbd_a;
+    frag[11] = (u32)(fbd_a >> 32);
+
+    /* Tiler heap: empty (bottom == base), 2 MiB chunk. */
+    heap[0] = 9u | (2u << 4) | (3u << 8);             /* Buffer/tiler/2M */
+    heap[1] = TILER_HEAP_SIZE;
+    heap[2] = (u32)TILER_HEAP_BASE;
+    heap[3] = (u32)(TILER_HEAP_BASE >> 32);
+    heap[4] = (u32)TILER_HEAP_BASE;
+    heap[5] = (u32)(TILER_HEAP_BASE >> 32);
+    heap[6] = (u32)(TILER_HEAP_BASE + TILER_HEAP_SIZE);
+    heap[7] = (u32)((TILER_HEAP_BASE + TILER_HEAP_SIZE) >> 32);
+
+    /* Tiler context: all hierarchy levels, 512x512, heap descriptor. */
+    tctx[2] = 0xffu;
+    tctx[3] = (FB_TEST_W - 1u) | ((FB_TEST_H - 1u) << 16);
+    tctx[6] = (u32)heap_a;
+    tctx[7] = (u32)(heap_a >> 32);
+
+    /* Framebuffer descriptor parameters (128 B). */
+    fbd[8] = (FB_TEST_W - 1u) | ((FB_TEST_H - 1u) << 16);
+    fbd[9] = 0;                                       /* bound min 0,0 */
+    fbd[10] = (FB_TEST_W - 1u) | ((FB_TEST_H - 1u) << 16);
+    /* tile 16x16 (log2 4), tie-break 2, 1 sample, 1 RT, 1 KiB tile buffer. */
+    fbd[11] = (4u << 9) | (2u << 6) | (1u << 15) | (1u << 24);
+    fbd[12] = 1u << 16;                               /* Z internal D24 */
+    fbd[14] = (u32)tctx_a;
+    fbd[15] = (u32)(tctx_a >> 32);
+
+    /* Render target: linear RGBA8, BGRA byte order, clear colour, writeback. */
+    rt[0] = 1u << 26;                                 /* internal RGBA8 */
+    rt[1] = 1u | (19u << 3) | (2u << 8) | (1u << 15) | (0x60au << 16) |
+            (1u << 31);                               /* clean tile write */
+    rt[8] = (u32)FB_TEST_BASE;
+    rt[9] = (u32)(FB_TEST_BASE >> 32);
+    rt[10] = FB_TEST_STRIDE;
+    rt[11] = 0;
+    rt[12] = FB_TEST_CLEAR;
+    rt[13] = FB_TEST_CLEAR;
+    rt[14] = FB_TEST_CLEAR;
+    rt[15] = FB_TEST_CLEAR;
+
+    /* Poison the first pixels so a missing writeback is obvious. */
+    volatile u32 *fb = (volatile u32 *)FB_TEST_BASE;
+    for (u32 i = 0; i < 16u; i++) fb[i] = 0xdeadbeefu;
+    cache_clean_invalidate(FB_TEST_BASE, 64u);
+    cache_clean_invalidate((u64)gpu_scratch, 0x400u);
+
+    wr32(gpu.base + JOB_INT_MASK, 0);
+    wr32(gpu.base + JOB_INT_CLEAR, 0xffffffffu);
+    wr32(gpu.base + MMU_INT_CLEAR, 0xffffffffu);
+
+    wr32(gpu.base + JS_HEAD_NEXT_LO(0), (u32)frag_a);
+    wr32(gpu.base + JS_HEAD_NEXT_HI(0), (u32)(frag_a >> 32));
+    wr32(gpu.base + JS_AFFINITY_NEXT_LO(0), gpu.shader_present);
+    wr32(gpu.base + JS_AFFINITY_NEXT_HI(0), 0);
+    wr32(gpu.base + JS_CONFIG_NEXT(0),
+         JS_CONFIG_BASE | JS_CONFIG_START_MMU);
+    wr32(gpu.base + JS_COMMAND_NEXT(0), JS_COMMAND_START);
+
+    u32 status = 0;
+    for (u32 i = 0; i < TIMEOUT_STEPS; i++) {
+        status = rd32(gpu.base + JOB_INT_RAWSTAT);
+        if (status & 1u) break;
+        udelay(TIMEOUT_US);
+    }
+    wr32(gpu.base + JOB_INT_CLEAR, status);
+
+    const u32 mmu = rd32(gpu.base + MMU_INT_RAWSTAT);
+    shim_logf("GPU: FBCLEAR rawstat=%x js=%x mmu=%x", (u64)status,
+              (u64)rd32(gpu.base + JS_STATUS(0)), (u64)mmu);
+    if (mmu)
+        shim_logf("GPU: FBCLEAR fault=%x addr=%x:%x",
+                  (u64)rd32(gpu.base + AS_FAULTSTATUS(0)),
+                  (u64)rd32(gpu.base + AS_FAULTADDRESS_HI(0)),
+                  (u64)rd32(gpu.base + AS_FAULTADDRESS_LO(0)));
+
+    __asm__ volatile("dsb sy" ::: "memory");
+    const u32 p0 = fb[0];
+    const u32 p1 = fb[1];
+    const u32 pl = fb[FB_TEST_W * FB_TEST_H - 1u];
+    shim_logf("GPU: FBCLEAR px %x %x %x want %x", (u64)p0, (u64)p1, (u64)pl,
+              (u64)0xFF3366CCu);
+    shim_logf("GPU: FBCLEAR %s",
+              (p0 == 0xFF3366CCu && p1 == 0xFF3366CCu &&
+               pl == 0xFF3366CCu) ? "PASS" : "FAIL");
+}
+
 static const struct job_case job_cases[] = {
     { "null_s0",     JOB_TYPE_NULL,        0, 1, 0, JS_CONFIG_BASE, 0, 0, 0, 0, 0 },
     { "null_s1",     JOB_TYPE_NULL,        1, 1, 0, JS_CONFIG_BASE, 0, 0, 0, 0, 0 },
@@ -1201,5 +1360,7 @@ int gpu_bringup(const fdt_u8 *dtb, u32 dtb_size)
     }
     shim_logf("GPU: test summary %d/%d completed", (u64)wins,
               (u64)ARRAY_SIZE(job_cases));
+
+    gpu_fragment_clear();
     return -30;
 }
