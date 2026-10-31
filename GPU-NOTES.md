@@ -129,6 +129,41 @@ wv_imm64_s0/s1/s2, wv_zero_s1, wv_imm32_s1, wv_idx0_s1, wv_barr_s1, wv_fred_s1
 Each logs `GPU: T <name> done/err raw js mmu rb`; ends with
 `GPU: test summary N/16` then `return -30` (fail → warm PSCI reset → ramoops).
 
+## Fragment clear (DONE 2026-10-31)
+
+`gpu_fragment_clear()` in `src/gpu.c` runs after the battery: one fragment job
+(type 9, index 1) with an **empty tiler heap**, so no geometry is rasterised,
+but the render target is still cleared and written back.  It validates the
+whole 3D descriptor set before shaders:
+
+- FBD 128 B: `parameters[16]` (width/height minus 1, bounds, tile 16x16 log2=4,
+  tie-break 2, 1 sample, RT count minus 1 = 0, colour-buffer allocation 1 KiB
+  `>> 10`, Z internal D24) + 64 B padding; the RT array starts at
+  `FBD + pan_size(FRAMEBUFFER)` (128), 64 B per RT.
+- RT 64 B: word0 internal format RGBA8 `1 << 26`; word1 write enable |
+  writeback format 19 (`R8G8B8A8`) `<< 3` | block format 2 (linear) `<< 8` |
+  dithering `1 << 15` | swizzle `0x60A << 16` (stores BGRA) | clean tile write
+  `1 << 31`; base/row stride at words 8/10; clear colour at words 12..15.
+- The clear colour is **one packed RGBA8 dword replicated in all four words**
+  (`pan_pack_color()` -> `pan_pack_color_32()`), not one channel per word.
+  A channel-per-word first attempt produced `0x00330000`.
+- Tiler heap 32 B: type 9 | buffer type 2 << 4 | chunk 2 MiB << 8, size
+  `0x200000`, base = bottom = `0x40400000`, top = base + size.
+- Tiler context 192 B: hierarchy mask `0xFF`, fb width/height minus 1,
+  heap descriptor pointer at words 6-7; polygon list stays 0.
+- Fragment job payload: bound min/max in **tiles** (`>> 4`), framebuffer =
+  `FBD | 1` (bit 0 = FBD present), no tile enable map.
+
+Test ranges are plain free RAM (DTB has no reservation in
+`0x40000000..0x48000000` beyond the shim/DTB): RT `0x40200000` (512x512x4) and
+tiler heap `0x40400000`; `mmu_init()` identity-maps both with 2 MiB blocks.
+Result: 7/7 attempts `rawstat=1 js=0 mmu=0`, `ff3366cc` throughout -> PASS.
+
+Note: a test build that loses its ramoops log (only the usual Android panic
+record survives) means the PSCI SYSTEM_RESET did not take and the bootloader
+watchdog did a **cold** reset.  The test build has no cpu1 reset timer (it is
+`#if XNU_PAYLOAD`), so the direct `psci_system_reset()` is the only warm path.
+
 ## Kernel facts used
 - `DRM_PANFROST_EXCEPTION_DATA_INVALID_FAULT = 0x58`.
 - G57 hw features include FLUSH_REDUCTION, JOBCHAIN_DISAMBIGUATION, XAFFINITY.
@@ -163,7 +198,14 @@ Each logs `GPU: T <name> done/err raw js mmu rb`; ends with
 2. DONE: `%s` name printing fixed — `struct job_case.name` is now
    `char name[12]` (inline bytes in .rodata) instead of `const char *`
    (link-time offset, printed empty).
-3. Triangle pipeline: tiler + fragment jobs, framebuffer/tile buffer,
-   Valhall shaders (Mesa ref only).  Jobs themselves now complete, so this
-   is the next milestone.  Re-flash `out-console/shim_b.img` first to verify
-   the wrap-around console and the printed test names.
+3. DONE: fragment clear (no geometry) — see "Fragment clear" above.
+4. Triangle: tiler job (Tiler Job 256 B, Draw @128, Position/Varying shader
+   environments) + fragment job with a tile enable map.  Needs real Valhall
+   vertex + fragment programs; the compute store shader in
+   `/home/fluff_/kl7/ios-kl7-v0.10.0/src/gpu_test.c` (`compute_shader_code`)
+   is the only known-good encoding template.  Prefer generating the programs
+   with Mesa's Valhall compiler (build a host tool from `mesa-ref`, do not
+   edit it) over hand-encoding.
+5. Optional visible step: point the RT at the real panel framebuffer
+   `0xFDFFF000` (stride 4352, 1080x2436), map `0xFDE00000..0xFE000000`, hold
+   the image briefly before reset.
