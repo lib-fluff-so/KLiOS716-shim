@@ -579,7 +579,16 @@ static void gpu_read_features(void)
 
 static void gpu_apply_g57_quirks(void)
 {
-    if ((gpu.gpu_id == 0x9001u) || (gpu.gpu_id == 0x9003u)) {
+    /*
+     * Kernel panfrost_model_cmp() folds the arch revision nibble away:
+     * when (id & 0xf000) is set it compares (id & 0xf00f).  MT6789 reports
+     * 0x9093, which therefore matches the 0x9003 G57 entry, so apply the
+     * same G57 quirks (SC_VAR_ALGORITHM + default IDVS group size).
+     */
+    u32 model = gpu.gpu_id;
+    if (model & 0xf000u) model &= 0xf00fu;
+
+    if ((model == 0x9001u) || (model == 0x9003u)) {
         u32 shader = rd32(gpu.base + GPU_SHADER_CONFIG);
         wr32(gpu.base + GPU_SHADER_CONFIG, SC_VAR_ALGORITHM);
         shim_logf("GPU: SHADER_CONFIG %x -> %x", (u64)shader,
