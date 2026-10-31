@@ -3,4 +3,7 @@
 
 void shim_logf(const char *fmt, ...);
 
+/* 0 => keep writing ramoops but stop drawing text on the panel. */
+extern int log_console_enabled;
+
 #endif

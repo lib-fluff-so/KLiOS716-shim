@@ -218,6 +218,8 @@ static int format_line(char *out, int cap, const char *fmt, va_list ap)
     return (int)(out - begin);
 }
 
+int log_console_enabled = 1;
+
 void shim_logf(const char *fmt, ...)
 {
     char line[160];
@@ -228,7 +230,7 @@ void shim_logf(const char *fmt, ...)
     if (n < 0) return;
     line[n++] = '\n';
     ramoops_write(line, (u32)n);
-    console_write(line, (unsigned long)n);
+    if (log_console_enabled) console_write(line, (unsigned long)n);
 }
 
 static void wdt_report(const char *when)

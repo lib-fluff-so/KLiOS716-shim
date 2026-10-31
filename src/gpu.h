@@ -5,4 +5,8 @@
 
 int gpu_bringup(const fdt_u8 *dtb, fdt_u32 dtb_size);
 
+#if PANEL_DEMO
+void gpu_panel_demo(void);
+#endif
+
 #endif
