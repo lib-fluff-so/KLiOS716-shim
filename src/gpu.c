@@ -144,11 +144,19 @@ typedef unsigned long u64;
 #define PROT_STEP2_1_ACK_MASK    (1u << 7)
 
 #define TOPCK_CLK_CFG_4          0x050u
+#define TOPCK_CLK_CFG_4_SET      0x054u
+#define TOPCK_CLK_CFG_4_CLR      0x058u
 #define TOPCK_CLK_CFG_UPDATE     0x004u
 #define TOPCK_MFG_REF_SHIFT      16u
 #define TOPCK_MFG_PLL_SEL        (1u << 18)
 #define TOPCK_MFG_REF_GATE       (1u << 23)
 #define TOPCK_MFG_UPDATE         (1u << 18)
+
+/* mfgcfg setclr gate (clk-mt6789-mfgcfg.c mfgcfg_cg_regs, BG3D bit 0). */
+#define MFGCFG_BG3D_STA          0x000u
+#define MFGCFG_BG3D_SET          0x004u
+#define MFGCFG_BG3D_CLR          0x008u
+#define MFGCFG_BG3D_BIT          1u
 
 #define MFGPLL_CON0              0x268u
 #define MFGPLL_CON1              0x26cu
@@ -389,14 +397,24 @@ static void mfg1_clear_protection(void)
 
 static int mfg_ref_clock_on(void)
 {
-    u32 cfg = rd32(gpu.topckgen + TOPCK_CLK_CFG_4);
-    cfg &= ~((0x3u << TOPCK_MFG_REF_SHIFT) | TOPCK_MFG_REF_GATE);
-    wr32(gpu.topckgen + TOPCK_CLK_CFG_4, cfg);
+    /*
+     * MediaTek topckgen muxes are not written through the state register:
+     * CLK_CFG_4 (0x50) reflects the current selection, while changes go to
+     * the write-1-to-clear / write-1-to-set pair at +0x58 / +0x54, followed
+     * by the update bit.  Match clk-mt6789.c MUX_GATE_CLR_SET_UPD.
+     *   mfg_ref_sel = index 0 (tck_26m_mx9), pdn bit23 cleared (ungated).
+     */
+    wr32(gpu.topckgen + TOPCK_CLK_CFG_4_CLR,
+         (0x3u << TOPCK_MFG_REF_SHIFT) | TOPCK_MFG_REF_GATE);
+    wr32(gpu.topckgen + TOPCK_CLK_CFG_4_SET, 0u);
     wr32(gpu.topckgen + TOPCK_CLK_CFG_UPDATE, TOPCK_MFG_UPDATE);
     udelay(20);
-    cfg = rd32(gpu.topckgen + TOPCK_CLK_CFG_4);
-    shim_logf("GPU: mfg_ref_sel=26 MHz CFG4=%x", (u64)cfg);
-    return (cfg & TOPCK_MFG_REF_GATE) ? -1 : 0;
+
+    u32 cfg = rd32(gpu.topckgen + TOPCK_CLK_CFG_4);
+    u32 ref = (cfg >> TOPCK_MFG_REF_SHIFT) & 0x3u;
+    shim_logf("GPU: mfg_ref_sel=%d CFG4=%x", (u64)ref, (u64)cfg);
+    if ((cfg & TOPCK_MFG_REF_GATE) || (ref != 0u)) return -1;
+    return 0;
 }
 
 static int mfg_pll_on(void)
@@ -451,22 +469,29 @@ static int mfg_main_clock_on(void)
 {
     if (mfg_pll_on()) return -1;
 
-    for (u32 attempt = 0; attempt < 5u; attempt++) {
-        u32 cfg = rd32(gpu.topckgen + TOPCK_CLK_CFG_4);
-        wr32(gpu.topckgen + TOPCK_CLK_CFG_4, cfg | TOPCK_MFG_PLL_SEL);
-        udelay(10);
-        if (rd32(gpu.topckgen + TOPCK_CLK_CFG_4) & TOPCK_MFG_PLL_SEL) break;
-        if (attempt == 4u) {
-            shim_logf("GPU: mfg_pll_sel did not latch (%x)",
-                      (u64)rd32(gpu.topckgen + TOPCK_CLK_CFG_4));
-            return -2;
-        }
+    /*
+     * mfg_pll_sel is a width-1 mux at bit 18 with no update bit
+     * (INV_OFS/INV_BIT).  Use the clr/set pair: index 1 = mfgpll_ck.
+     */
+    wr32(gpu.topckgen + TOPCK_CLK_CFG_4_CLR, TOPCK_MFG_PLL_SEL);
+    wr32(gpu.topckgen + TOPCK_CLK_CFG_4_SET, TOPCK_MFG_PLL_SEL);
+    udelay(10);
+    if (!(rd32(gpu.topckgen + TOPCK_CLK_CFG_4) & TOPCK_MFG_PLL_SEL)) {
+        shim_logf("GPU: mfg_pll_sel did not latch (%x)",
+                  (u64)rd32(gpu.topckgen + TOPCK_CLK_CFG_4));
+        return -2;
     }
 
-    wr32(gpu.mfg_top + 0x08u, 1u);
-    if (wait_for(gpu.mfg_top + 0x00u, 1u, 1u)) {
-        shim_logf("GPU: mfgcfg BG3D gate did not open (%x)",
-                  (u64)rd32(gpu.mfg_top + 0x00u));
+    /*
+     * mfgcfg_bg3d is a setclr gate (set +0x4, clr +0x8, sta +0x0, bit 0).
+     * Like every MediaTek setclr gate it is *enabled* by writing the clear
+     * register, and "enabled" reads back as the status bit being 0.
+     */
+    u32 bg3d_before = rd32(gpu.mfg_top + MFGCFG_BG3D_STA);
+    wr32(gpu.mfg_top + MFGCFG_BG3D_CLR, MFGCFG_BG3D_BIT);
+    if (wait_for(gpu.mfg_top + MFGCFG_BG3D_STA, MFGCFG_BG3D_BIT, 0u)) {
+        shim_logf("GPU: mfgcfg BG3D gate did not open (before=%x after=%x)",
+                  (u64)bg3d_before, (u64)rd32(gpu.mfg_top + MFGCFG_BG3D_STA));
         return -3;
     }
 
