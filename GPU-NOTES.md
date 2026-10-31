@@ -193,6 +193,147 @@ watchdog did a **cold** reset.  The test build has no cpu1 reset timer (it is
 - Use `adb wait-for-device` in background, not fixed sleeps.
 - Batch multiple tests (2..20) per binary to save flash cycles.
 
+## Job slots are functional, not cosmetic (SOLVED 2026-10-31)
+
+`GPU_JS_FEATURES(n)` on this G57 reports different capabilities per slot:
+
+```
+slot 0 = 0x20e  -> null(1), write value(2), cache flush(3), FRAGMENT(9)
+slot 1 = 0x1c9e -> null, write value, cache flush, compute(4), TILER(7)
+slot 2 = 0x1e   -> null, write value, cache flush, compute(4)
+slot 3 = 0
+```
+
+Bit map from the vendor DDK `kbase_gpuprops_parse_js_features()`
+(`mali_kbase_r54/mali_kbase_gpuprops.c:163`): null@1, write_value@2,
+cache_flush@3, compute_shader@4, tiler@7, fragment_shader@9.
+
+This matches mainline `panfrost_job_get_slot()` exactly:
+```
+JS0: fragment jobs.  JS1: vertex/tiler jobs.  JS2: compute jobs.
+```
+So **a MALLOC_VERTEX (type 11) IDVS job must be submitted on JS slot 1**, and
+a fragment job on slot 0. Matrix #1 and the first reference tests all used
+slot 0, which is why every type-11 job (even header-only) answered
+`JS_STATUS=0x58 DATA_INVALID_FAULT` regardless of its contents: the slot
+rejects the type before reading the payload.
+
+Hardware confirmation (matrix #2, one boot, 20 cases, fresh reset per case):
+
+| case | slots/sections | result |
+|---|---|---|
+| `s0_full` | full job, slot 0 | `v=58` |
+| `s2_full` | full job, slot 2 | `v=58` |
+| `s1_hdr`  | header only, slot 1 | **`v=0` PASS** |
+| `s1_prim` | + PRIMITIVE, slot 1 | **`v=0` PASS** |
+| `s1_inst` | + INSTANCE/ALLOCATION | `v=58` |
+| `s1_tiler`/`s1_draw`/`s1_full` | complete, slot 1 | `v=58` |
+
+Descriptor alignment, JS_CONFIG, affinity, flush reduction, SHADER_CONFIG
+(0 / SC_VAR_ALGORITHM / TLS hash / attribute bits) and JM_CONFIG (0 /
+IDVS group size 0x3f) make no difference once the type is on slot 1.
+
+Gotcha found while instrumenting: `JOB_INT_RAWSTAT` uses bit pairs
+`MK_JS_MASK(j) = 0x10001 << j` (bit j = done, bit j+16 = error).  Waiting on
+`0x10001` for a slot-1 job never fires, so the first slot-1 matrix "timed
+out" and the fault pointer was never printed.
+
+## The vertex shader environment's Thread storage must be non-NULL (SOLVED)
+
+Matrix #3 (28 cases, one boot) delta-debugged the complete slot-1 job:
+
+| case | change | result |
+|---|---|---|
+| `a_all` | complete job, allocation = 16 | `v=58 ex=160258 fp=0` |
+| `a_ni` | minus INSTANCE/ALLOCATION | **`v=0`** (instance count 0: nothing to run) |
+| `b_pos_i` | PRIM+INST+POS | `v=58 ex=58 fp=<job>` |
+| `d_a0` | complete job, ALLOCATION **word = 0** | **`v=0`** |
+| `d_a1..d_a64` | allocation 1/4/8/16/32/64 | `v=58` |
+| `d_attr16`, `d_both16` | attribute stride 16 | `v=58` |
+
+So the job is structurally fine and any nonzero allocation stride makes the
+hardware launch the position shader; the fault is then "DATA_INVALID (0x58),
+access type READ (bits 8-9 = 2), fault pointer 0" -> a descriptor at address 0.
+
+Matrix #4 (14 cases) filled the Shader Environment pointers one at a time:
+
+| case | field made non-zero | result |
+|---|---|---|
+| `g_base`, `g_pres`, `g_fres`, `g_bres`, `g_presnc`, `g_pressm`, `g_ftls`, `g_pfau`, `g_ffau` | one pointer each | `v=58 ex=160258` |
+| **`g_ptls`** | **POSITION Thread storage** | **`v=0`** |
+| `g_all`, `g_allnc`, `g_allsm`, `g_phres` | everything | `v=0` |
+
+`Thread storage` is the one that matters; Resources/FAU are irrelevant for
+these shaders (although Mesa always passes `T.gpu | nr_tables`, so the shim
+now does too).  The vertex job then completes and the tiler runs.
+
+Note the `ex` bit fields: low byte = JS_STATUS code (0x58 DATA_INVALID),
+bits 8-9 = access type (2 = READ), and the fault pointer is the offending
+address.  `ex=58 fp=<job address>` is the "the job as a whole is rejected"
+signature (e.g. no tiler pointer / no DRAW while an allocation is requested).
+
+## The DCD depth/stencil descriptor is mandatory (SOLVED: the triangle renders)
+
+Matrix #6 showed the fragment job completing only when the tiler context's
+polygon list was zeroed (`j_pl0`) or the FBD tiler pointer was zeroed
+(`j_til0`) -- i.e. whenever the fragment pass had no tiles, and therefore no
+fragment shader, to run.  Every case that actually executed the FS hung
+(`JS_STATUS=8`, ACTIVE) after raising an MMU fault `0x7002c1`
+(translation fault level 0, access type READ, address 0).
+
+The missing descriptor is the **Depth/stencil** pointer in the DCD
+(Draw words 10-11, job words 42-43).  It was always zero in the shim.  Mesa
+always emits one (`panfrost_emit_depth_stencil`), even when no depth buffer is
+bound, and the fragment pass fetches it as soon as it runs a pixel; a zero
+pointer makes it read address 0.
+
+`tools/pan_desc.c` now dumps it through Mesa's own packer:
+
+```
+pan_pack(&p, DEPTH_STENCIL, cfg) { ... zsa defaults, depth/stencil disabled ... }
+= 00070077 ffffffff 00000000 00000000 e4c00000 00000000 00000000 00000000
+```
+
+(32 bytes, 32-byte aligned: type 7, front/back func = Always, write/value
+masks 0xff, word 4 = depth cull + clamp [0,1] + source fixed-function +
+depth function Always.)
+
+Matrix #7 (8 cases, one boot):
+
+| case | change | result |
+|---|---|---|
+| `m_ctl` | no D/S descriptor | `v=0 f=8` (hangs, as before) |
+| **`m_ds`** | **D/S descriptor added** | **`v=0 f=0 px=ffff4d1a/ffff4d1a/ff000000`** |
+| `m_dsall` | plus every env pointer | `v=0 f=0`, same pixels |
+| `m_dstri` | frag bounds = the triangle's tiles | renders |
+| `m_ds1t` | frag bounds = one tile | completes |
+| `m_env`, `m_h128`, `m_c256` | dumps / 128 MiB heap / 256 KiB chunks | all render |
+
+`px=ffff4d1a` is exactly the fragment shader's (1.0, 0.30, 0.10, 1.0) in
+ARGB32 memory order (R=0xff G=0x4d B=0x1a), and `ff000000` is the clear
+colour outside the triangle.  **The tiler + fragment triangle works.**
+
+Also settled by the dumps: the polygon list at `tctx[0]` is *not* garbage --
+its first tile descriptor is simply zero (tile 0,0 contains no polygons),
+which is why dumping 32 words there showed zeros.  The tiler output was
+correct all along; the fault was entirely the missing D/S descriptor.
+
+## Panel (real display) path
+
+`PANEL_DEMO=1` adds a final demo case that renders the same job into the
+console's own framebuffer:
+
+* base `0xFDFFF000`, 1080x2436, stride 4352, ARGB32 in memory
+  (the RT descriptor already produces that layout);
+* `mmu_map_range(0xFDFFF000, +4352*2436)` identity-mapped (14 MiB);
+* shaders regenerated with `PAN_VP="540,-1218,540,1218"` (full-framebuffer
+  viewport) into `src/gpu_shaders_panel.h`; the VS grows to 256 bytes, which
+  is why the shader copy loops now use `ARRAY_SIZE`;
+* the triangle spans x 135..945, y 304..2131 on the panel;
+* console output is suppressed (`log_console_enabled = 0`) before the draw so
+  no text lands on top, and the image is held for 240 s with the watchdog
+  petted.
+
 ## NEXT
 1. DONE: ACP fix built, flashed and verified — 16/16 jobs complete, no 0x58.
 2. DONE: `%s` name printing fixed — `struct job_case.name` is now
