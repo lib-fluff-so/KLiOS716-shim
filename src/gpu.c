@@ -86,11 +86,16 @@ typedef unsigned long u64;
 #define AS_FAULTADDRESS_HI(as)  (MMU_AS(as) + 0x24u)
 #define AS_STATUS(as)           (MMU_AS(as) + 0x28u)
 #define AS_COMMAND_UPDATE       0x01u
+#define AS_COMMAND_LOCK         0x02u
 #define AS_COMMAND_FLUSH_MEM    0x05u
 #define AS_STATUS_AS_ACTIVE     0x01u
 
 #define AS_TRANSTAB_MODE_TABLE  0x03u
 #define AS_TRANSTAB_READ_INNER  0x04u
+/*
+ * SHARE_OUTER is only set when cfg->coherent_walk is true; the Mali node in
+ * the live DTB has no "dma-coherent", so upstream would program 0x...07.
+ */
 #define AS_TRANSTAB_SHARE_OUTER 0x10u
 #define MALI_MEMATTR            0x888d88u
 
@@ -98,9 +103,15 @@ typedef unsigned long u64;
 #define LPAE_LEAF_DESC          0x001u
 #define LPAE_ATTR_NC            0x000u
 #define LPAE_SH_OS              0x200u
-#define LPAE_nG                 0x800u
-#define LPAE_AP_UNPRIV          0x040u
-#define LPAE_AP_RDONLY          0x080u
+/*
+ * Mali stage-2 style permissions: there is no AP[2:1]/nG; the hardware reads
+ * the HAP bits directly.  Upstream io-pgtable (arm_lpae_prot_to_pte) emits
+ * exactly SH_OS | HAP_READ [+ HAP_WRITE] for Mali and never sets AF.  The
+ * MediaTek GPU has no IOMMU in the path, so these flags are what the GPU's
+ * own MMU checks when walking its page tables.
+ */
+#define LPAE_HAP_READ           0x040u
+#define LPAE_HAP_WRITE          0x080u
 
 #define GPU_PAGE_SIZE           0x1000u
 
@@ -656,9 +667,27 @@ static u64 page_table_desc(u64 pa)
  */
 static u64 page_block_desc(u64 pa, int writable)
 {
-    u64 flags = LPAE_LEAF_DESC | LPAE_SH_OS | LPAE_nG | LPAE_AP_UNPRIV;
-    if (!writable) flags |= LPAE_AP_RDONLY;
+    u64 flags = LPAE_LEAF_DESC | LPAE_SH_OS | LPAE_HAP_READ;
+    if (writable) flags |= LPAE_HAP_WRITE;
     return (pa & ~(MALI_BLOCK_2M - 1u)) | flags;
+}
+
+/*
+ * The CPU is entered from the bootloader with translation off, but the data
+ * cache state is not guaranteed.  Clean+invalidate every line of a buffer the
+ * GPU is about to read/write through its MMU so the copies in DRAM and in the
+ * CPU caches agree.  Harmless (a no-op) when the caches are already off.
+ */
+static void cache_clean_invalidate(u64 addr, u64 size)
+{
+    const u64 line = 64u;
+    u64 start = addr & ~(line - 1u);
+    u64 end = (addr + size + line - 1u) & ~(line - 1u);
+
+    for (u64 p = start; p < end; p += line)
+        __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+    __asm__ volatile("isb" ::: "memory");
 }
 
 static void mmu_clear(void)
@@ -711,17 +740,20 @@ static int mmu_configure_as0(u64 pgd)
 
     if (mmu_wait_ready()) return -3;
 
-    wr32(gpu.base + AS_LOCKADDR_LO(0), 27u);
+    /* Lock and flush the whole address space before programming the table,
+     * matching Panfrost's mmu_hw_do_operation_locked(..., 0, ~0ULL,
+     * AS_COMMAND_FLUSH_MEM): region_width for a full 64-bit range is 63. */
+    wr32(gpu.base + AS_LOCKADDR_LO(0), 63u);
     wr32(gpu.base + AS_LOCKADDR_HI(0), 0);
-    if (mmu_command(AS_COMMAND_FLUSH_MEM)) return -4;
+    if (mmu_command(AS_COMMAND_LOCK)) return -4;
+    if (mmu_command(AS_COMMAND_FLUSH_MEM)) return -5;
 
-    u64 transtab = pgd | AS_TRANSTAB_MODE_TABLE |
-                   AS_TRANSTAB_READ_INNER | AS_TRANSTAB_SHARE_OUTER;
+    u64 transtab = pgd | AS_TRANSTAB_MODE_TABLE | AS_TRANSTAB_READ_INNER;
     wr32(gpu.base + AS_TRANSTAB_LO(0), (u32)transtab);
     wr32(gpu.base + AS_TRANSTAB_HI(0), (u32)(transtab >> 32));
     wr32(gpu.base + AS_MEMATTR_LO(0), MALI_MEMATTR & 0xffffffffu);
     wr32(gpu.base + AS_MEMATTR_HI(0), (u32)((u64)MALI_MEMATTR >> 32));
-    if (mmu_command(AS_COMMAND_UPDATE)) return -5;
+    if (mmu_command(AS_COMMAND_UPDATE)) return -6;
 
     u32 tt_lo = rd32(gpu.base + AS_TRANSTAB_LO(0));
     u32 tt_hi = rd32(gpu.base + AS_TRANSTAB_HI(0));
@@ -744,11 +776,14 @@ static int mmu_init(void)
 
     mmu_clear();
     mmu_map_range(image_base, image_base + image_size, 1);
+    cache_clean_invalidate((u64)page_tables[0], sizeof(page_tables));
 
     shim_logf("GPU: page tables PGD=%x PUD=%x PMD=%x PTE=%x scratch=%x",
               (u64)page_tables[0], (u64)page_tables[1],
               (u64)page_tables[2], (u64)page_tables[3],
               (u64)gpu_scratch);
+    shim_logf("GPU: PTE PGD0=%w PUD1=%w PMD0=%w",
+              page_tables[0][0], page_tables[1][1], page_tables[2][0]);
     shim_logf("GPU: MMU identity image %x..%x (%d KiB)",
               image_base, image_base + image_size,
               (u64)(image_size / 1024u));
@@ -761,6 +796,223 @@ static int mmu_init(void)
     shim_logf("GPU: MMU AS0 ready (identity 2 MiB blocks)");
     return 0;
 }
+
+/* ---- job scheduler experiment battery ---------------------------------- */
+
+#define JOB_INT_RAWSTAT          0x1000u
+#define JOB_INT_CLEAR            0x1004u
+#define JOB_INT_MASK             0x1008u
+#define JS_BASE                  0x1800u
+#define JS_SLOT_STRIDE           0x80u
+#define JS_HEAD_LO(js)           (JS_BASE + (js) * JS_SLOT_STRIDE + 0x00u)
+#define JS_TAIL_LO(js)           (JS_BASE + (js) * JS_SLOT_STRIDE + 0x08u)
+#define JS_CONFIG(js)            (JS_BASE + (js) * JS_SLOT_STRIDE + 0x18u)
+#define JS_COMMAND(js)           (JS_BASE + (js) * JS_SLOT_STRIDE + 0x20u)
+#define JS_STATUS(js)            (JS_BASE + (js) * JS_SLOT_STRIDE + 0x24u)
+#define JS_HEAD_NEXT_LO(js)      (JS_BASE + (js) * JS_SLOT_STRIDE + 0x40u)
+#define JS_HEAD_NEXT_HI(js)      (JS_BASE + (js) * JS_SLOT_STRIDE + 0x44u)
+#define JS_AFFINITY_NEXT_LO(js)  (JS_BASE + (js) * JS_SLOT_STRIDE + 0x50u)
+#define JS_AFFINITY_NEXT_HI(js)  (JS_BASE + (js) * JS_SLOT_STRIDE + 0x54u)
+#define JS_CONFIG_NEXT(js)       (JS_BASE + (js) * JS_SLOT_STRIDE + 0x58u)
+#define JS_COMMAND_NEXT(js)      (JS_BASE + (js) * JS_SLOT_STRIDE + 0x60u)
+#define JS_FLUSH_ID_NEXT(js)     (JS_BASE + (js) * JS_SLOT_STRIDE + 0x70u)
+
+#define JS_COMMAND_NOP           0x00u
+#define JS_COMMAND_START         0x01u
+#define JS_COMMAND_HARD_STOP     0x03u
+
+#define JS_CONFIG_START_MMU      (1u << 10)
+#define JS_CONFIG_FLUSH_RED      (1u << 14)
+/* priority 8, clean+invalidate at both ends of the job chain */
+#define JS_CONFIG_PRI_8          (8u << 16)
+#define JS_CONFIG_FLUSH_BOTH     0x00003300u
+#define JS_CONFIG_BASE           (JS_CONFIG_PRI_8 | JS_CONFIG_FLUSH_BOTH)
+
+#define JOB_TYPE_NULL            1u
+#define JOB_TYPE_WRITE_VALUE     2u
+#define JOB_TYPE_CACHE_FLUSH     3u
+
+#define WRITE_VALUE_ZERO         3u
+#define WRITE_VALUE_IMM32        6u
+#define WRITE_VALUE_IMM64        7u
+
+/*
+ * Valhall job descriptors are 128-byte aligned.  The 32-byte header is
+ * followed by a 32-byte payload interpreted per job type (genxml v9 "Job
+ * Header", "Write Value Job", "Cache Flush Job").
+ */
+struct job_blob {
+    volatile u32 header[8];
+    volatile u32 payload[8];
+} __attribute__((aligned(128)));
+
+static struct job_blob job;
+static volatile u64 wv_target;
+
+struct job_case {
+    /* Inline storage: a const char * in .rodata would stay a link-time
+     * offset (no runtime relocation), so %s printed an empty string. */
+    char name[12];
+    u32 type;
+    u32 js;
+    u32 index;
+    u32 barrier;
+    u32 cfg;          /* complete JS_CONFIG_NEXT value */
+    u32 affinity;     /* 0 => gpu.shader_present */
+    u32 wv_type;
+    u32 flush0;
+    u32 flush1;
+    int wv;
+};
+
+struct job_result {
+    int done;
+    int err;
+    u32 rawstat;
+    u32 js_status;
+    u32 mmu_rawstat;
+    u32 fault_status;
+    u32 fault_hi;
+    u32 fault_lo;
+    u64 readback;
+};
+
+static void job_zero(void)
+{
+    for (u32 i = 0; i < ARRAY_SIZE(job.header); i++) job.header[i] = 0;
+    for (u32 i = 0; i < ARRAY_SIZE(job.payload); i++) job.payload[i] = 0;
+}
+
+static void job_set_header(u32 type, u32 index, u32 barrier)
+{
+    job.header[4] = ((type & 0x7fu) << 1) |
+                    ((barrier & 1u) << 8) |
+                    ((index & 0xffffu) << 16);
+}
+
+/* genxml v9 "Write Value Job Payload": address @0, type @8, immediate @16. */
+static void job_set_write_value(u64 address, u32 type, u64 value)
+{
+    job.payload[0] = (u32)address;
+    job.payload[1] = (u32)(address >> 32);
+    job.payload[2] = type & 0x7u;
+    job.payload[3] = 0;
+    job.payload[4] = (u32)value;
+    job.payload[5] = (u32)(value >> 32);
+    job.payload[6] = 0;
+    job.payload[7] = 0;
+}
+
+/* A job fault can leave the slot wedged, so restart cleanly between cases. */
+static int gpu_reset_for_test(void)
+{
+    int rc = gpu_soft_reset();
+    if (rc) return rc;
+    gpu_apply_g57_quirks();
+    rc = gpu_power_units_on();
+    if (rc) return rc;
+    return mmu_configure_as0((u64)page_tables[0]);
+}
+
+static void gpu_run_case(const struct job_case *c, struct job_result *r)
+{
+    r->done = 0;
+    r->err = 0;
+    r->rawstat = 0;
+    r->js_status = 0;
+    r->mmu_rawstat = 0;
+    r->fault_status = 0;
+    r->fault_hi = 0;
+    r->fault_lo = 0;
+    r->readback = 0;
+
+    if (gpu_reset_for_test()) {
+        r->err = 1;
+        r->js_status = 0xdead;
+        return;
+    }
+
+    job_zero();
+    job_set_header(c->type, c->index, c->barrier);
+    if (c->wv)
+        job_set_write_value((u64)&wv_target, c->wv_type,
+                            0xa5a5a5a55a5a5a5aull);
+    else if (c->type == JOB_TYPE_CACHE_FLUSH) {
+        job.payload[0] = c->flush0;
+        job.payload[1] = c->flush1;
+    }
+    wv_target = 0x1111222233334444ull;
+    cache_clean_invalidate((u64)&job, sizeof(job));
+    cache_clean_invalidate((u64)&wv_target, sizeof(wv_target));
+
+    u32 affinity = c->affinity ? c->affinity : gpu.shader_present;
+
+    wr32(gpu.base + JOB_INT_MASK, 0);
+    wr32(gpu.base + JOB_INT_CLEAR, 0xffffffffu);
+    wr32(gpu.base + MMU_INT_CLEAR, 0xffffffffu);
+
+    wr32(gpu.base + JS_HEAD_NEXT_LO(c->js), (u32)(u64)&job);
+    wr32(gpu.base + JS_HEAD_NEXT_HI(c->js), (u32)((u64)&job >> 32));
+    wr32(gpu.base + JS_AFFINITY_NEXT_LO(c->js), affinity);
+    wr32(gpu.base + JS_AFFINITY_NEXT_HI(c->js), 0);
+    wr32(gpu.base + JS_CONFIG_NEXT(c->js), c->cfg);
+    if (c->cfg & JS_CONFIG_FLUSH_RED)
+        wr32(gpu.base + JS_FLUSH_ID_NEXT(c->js), 0);
+    wr32(gpu.base + JS_COMMAND_NEXT(c->js), JS_COMMAND_START);
+
+    u32 status = 0;
+    for (u32 i = 0; i < TIMEOUT_STEPS; i++) {
+        status = rd32(gpu.base + JOB_INT_RAWSTAT);
+        if (status & ((1u << c->js) | (1u << (16u + c->js)))) break;
+        udelay(TIMEOUT_US);
+    }
+    r->rawstat = status;
+    r->done = (status >> c->js) & 1u;
+    r->err = (status >> (16u + c->js)) & 1u;
+    r->js_status = rd32(gpu.base + JS_STATUS(c->js));
+    r->mmu_rawstat = rd32(gpu.base + MMU_INT_RAWSTAT);
+    if (r->mmu_rawstat) {
+        r->fault_status = rd32(gpu.base + AS_FAULTSTATUS(0));
+        r->fault_hi = rd32(gpu.base + AS_FAULTADDRESS_HI(0));
+        r->fault_lo = rd32(gpu.base + AS_FAULTADDRESS_LO(0));
+    }
+    wr32(gpu.base + JOB_INT_CLEAR, status);
+    wr32(gpu.base + MMU_INT_CLEAR, 0xffffffffu);
+    cache_clean_invalidate((u64)&wv_target, sizeof(wv_target));
+    r->readback = wv_target;
+}
+
+static const struct job_case job_cases[] = {
+    { "null_s0",     JOB_TYPE_NULL,        0, 1, 0, JS_CONFIG_BASE, 0, 0, 0, 0, 0 },
+    { "null_s1",     JOB_TYPE_NULL,        1, 1, 0, JS_CONFIG_BASE, 0, 0, 0, 0, 0 },
+    { "null_s2",     JOB_TYPE_NULL,        2, 1, 0, JS_CONFIG_BASE, 0, 0, 0, 0, 0 },
+    { "flush0_s0",   JOB_TYPE_CACHE_FLUSH, 0, 1, 0, JS_CONFIG_BASE, 0, 0,
+      0x00000000u, 0x00000000u, 0 },
+    { "flushall_s0", JOB_TYPE_CACHE_FLUSH, 0, 1, 0, JS_CONFIG_BASE, 0, 0,
+      0x03030007u, 0x00000003u, 0 },
+    { "wv_imm64_s0", JOB_TYPE_WRITE_VALUE, 0, 1, 0, JS_CONFIG_BASE, 0,
+      WRITE_VALUE_IMM64, 0, 0, 1 },
+    { "wv_imm64_s1", JOB_TYPE_WRITE_VALUE, 1, 1, 0, JS_CONFIG_BASE, 0,
+      WRITE_VALUE_IMM64, 0, 0, 1 },
+    { "wv_imm64_s2", JOB_TYPE_WRITE_VALUE, 2, 1, 0, JS_CONFIG_BASE, 0,
+      WRITE_VALUE_IMM64, 0, 0, 1 },
+    { "wv_zero_s1",  JOB_TYPE_WRITE_VALUE, 1, 1, 0, JS_CONFIG_BASE, 0,
+      WRITE_VALUE_ZERO, 0, 0, 1 },
+    { "wv_imm32_s1", JOB_TYPE_WRITE_VALUE, 1, 1, 0, JS_CONFIG_BASE, 0,
+      WRITE_VALUE_IMM32, 0, 0, 1 },
+    { "wv_idx0_s1",  JOB_TYPE_WRITE_VALUE, 1, 0, 0, JS_CONFIG_BASE, 0,
+      WRITE_VALUE_IMM64, 0, 0, 1 },
+    { "wv_barr_s1",  JOB_TYPE_WRITE_VALUE, 1, 1, 1, JS_CONFIG_BASE, 0,
+      WRITE_VALUE_IMM64, 0, 0, 1 },
+    { "wv_fred_s1",  JOB_TYPE_WRITE_VALUE, 1, 1, 0,
+      JS_CONFIG_BASE | JS_CONFIG_FLUSH_RED, 0, WRITE_VALUE_IMM64, 0, 0, 1 },
+    { "wv_smmu_s1",  JOB_TYPE_WRITE_VALUE, 1, 1, 0,
+      JS_CONFIG_BASE | JS_CONFIG_START_MMU, 0, WRITE_VALUE_IMM64, 0, 0, 1 },
+    { "wv_aff1_s1",  JOB_TYPE_WRITE_VALUE, 1, 1, 0, JS_CONFIG_BASE, 1,
+      WRITE_VALUE_IMM64, 0, 0, 1 },
+    { "wv_nopri_s1", JOB_TYPE_WRITE_VALUE, 1, 1, 0, JS_CONFIG_FLUSH_BOTH, 0,
+      WRITE_VALUE_IMM64, 0, 0, 1 },
+};
 
 static int gpu_power_and_clock(void)
 {
@@ -872,6 +1124,10 @@ int gpu_bringup(const fdt_u8 *dtb, u32 dtb_size)
     if (gpu_ready) return 0;
     shim_logf("GPU: bring-up start");
 
+    u64 sctlr;
+    __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
+    shim_logf("GPU: SCTLR_EL1=%w", sctlr);
+
     int rc = parse_platform(dtb, dtb_size);
     if (rc) {
         shim_logf("GPU: platform parse failed rc=%d", (u64)(-rc));
@@ -893,7 +1149,28 @@ int gpu_bringup(const fdt_u8 *dtb, u32 dtb_size)
     rc = mmu_init();
     if (rc) return rc;
 
-    gpu_ready = 1;
-    shim_logf("GPU: bring-up complete");
-    return 0;
+    /*
+     * Run a battery of job configurations so one boot yields many data
+     * points: job type, JS slot, index/barrier, flush-reduction, START_MMU,
+     * affinity and priority.  Every case logs done/err, JS_STATUS, the MMU
+     * fault (if any) and the write-value readback.
+     */
+    int wins = 0;
+    for (u32 i = 0; i < ARRAY_SIZE(job_cases); i++) {
+        struct job_result r;
+        gpu_run_case(&job_cases[i], &r);
+        shim_logf("GPU: T %s done=%d err=%d raw=%x js=%x mmu=%x rb=%x",
+                  job_cases[i].name, (u64)r.done, (u64)r.err,
+                  (u64)r.rawstat, (u64)r.js_status,
+                  (u64)r.mmu_rawstat, r.readback);
+        if (r.mmu_rawstat)
+            shim_logf("GPU: T %s fault=%x addr=%x:%x tail=%x",
+                      job_cases[i].name, (u64)r.fault_status,
+                      (u64)r.fault_hi, (u64)r.fault_lo,
+                      (u64)rd32(gpu.base + JS_TAIL_LO(job_cases[i].js)));
+        if (r.done && !r.err) wins++;
+    }
+    shim_logf("GPU: test summary %d/%d completed", (u64)wins,
+              (u64)ARRAY_SIZE(job_cases));
+    return -30;
 }
