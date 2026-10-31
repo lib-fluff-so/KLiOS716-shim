@@ -14,6 +14,8 @@ typedef __builtin_va_list va_list;
 #include "memmap.h"
 #include "loader.h"
 #include "xnu_payload.h"
+#include "log.h"
+#include "gpu.h"
 
 #ifndef RAMOOPS_LOG
 #define RAMOOPS_LOG 1
@@ -216,7 +218,7 @@ static int format_line(char *out, int cap, const char *fmt, va_list ap)
     return (int)(out - begin);
 }
 
-static void logf(const char *fmt, ...)
+void shim_logf(const char *fmt, ...)
 {
     char line[160];
     va_list ap;
@@ -234,7 +236,7 @@ static void wdt_report(const char *when)
     volatile u32 *w = (volatile u32 *)WDT_BASE;
     u32 mode = w[WDT_MODE_REG / 4];
     u32 length = w[WDT_LENGTH_REG / 4];
-    logf("wdt(%s): MODE=%x LENGTH=%x enabled=%d", when, (u64)mode, (u64)length,
+    shim_logf("wdt(%s): MODE=%x LENGTH=%x enabled=%d", when, (u64)mode, (u64)length,
          (u64)(mode & WDT_MODE_EN));
 }
 
@@ -256,6 +258,7 @@ static __attribute__((unused)) void wdt_arm(u32 ticks)
 #define PSCI_RESET_CPU_MPIDR 0x100UL   /* cpu1: Aff1 = 1 */
 #define PSCI_RESET_DELAY_S   50u
 
+#if XNU_PAYLOAD
 static u64 psci_smc(u64 fn, u64 a1, u64 a2, u64 a3)
 {
     register u64 x0 __asm__("x0") = fn;
@@ -292,9 +295,10 @@ static void psci_start_reset_timer(void)
 {
     u64 entry = (u64)(unsigned long)&psci_reset_timer;
     u64 rc = psci_smc(PSCI_CPU_ON, PSCI_RESET_CPU_MPIDR, entry, 0);
-    logf("psci cpu_on(mpidr=%x entry=%x) -> %x", PSCI_RESET_CPU_MPIDR,
+    shim_logf("psci cpu_on(mpidr=%x entry=%x) -> %x", PSCI_RESET_CPU_MPIDR,
          entry, rc);
 }
+#endif /* XNU_PAYLOAD */
 
 #if WDT_DISABLE_AT_HANDOFF
 static __attribute__((unused)) void wdt_disable(void)
@@ -327,17 +331,17 @@ static __attribute__((noreturn)) void psci_system_reset(void)
         : "=r"(status)
         :
         : "x0", "x1", "x2", "x3", "memory");
-    logf("ERROR: PSCI SYSTEM_RESET returned x0=%x", status);
+    shim_logf("ERROR: PSCI SYSTEM_RESET returned x0=%x", status);
     for (;;) __asm__ volatile("wfe");
 }
 
 static __attribute__((noreturn)) void finish_test_attempt(const char *reason)
 {
 #if AUTO_REBOOT_TEST
-    logf("REBOOT: %s; PSCI SYSTEM_RESET", reason);
+    shim_logf("REBOOT: %s; PSCI SYSTEM_RESET", reason);
     psci_system_reset();
 #else
-    logf("HALT: %s", reason);
+    shim_logf("HALT: %s", reason);
     for (;;) __asm__ volatile("wfe");
 #endif
 }
@@ -521,24 +525,24 @@ static void zero_words(u64 dst, u64 size)
 __attribute__((noreturn)) void exception_c_entry(u64 esr, u64 far, u64 elr, u64 spsr)
 {
     __asm__ volatile("msr daifset, #0xf" ::: "memory");
-    logf("PANIC: exception in shim");
-    logf("ESR=%w FAR=%w", esr, far);
-    logf("ELR=%w SPSR=%w", elr, spsr);
+    shim_logf("PANIC: exception in shim");
+    shim_logf("ESR=%w FAR=%w", esr, far);
+    shim_logf("ELR=%w SPSR=%w", elr, spsr);
 #if AUTO_REBOOT_TEST
     finish_test_attempt("shim exception");
 #else
-    logf("HALT: display + ramoops contain panic");
+    shim_logf("HALT: display + ramoops contain panic");
     for (;;) __asm__ volatile("wfe");
 #endif
 }
 
 static __attribute__((noreturn)) void fail(const char *reason, int rc)
 {
-    logf("ERROR: %s (rc=%d)", reason, (u64)(rc < 0 ? -rc : rc));
+    shim_logf("ERROR: %s (rc=%d)", reason, (u64)(rc < 0 ? -rc : rc));
 #if AUTO_REBOOT_TEST
     finish_test_attempt("shim error; ramoops preserved");
 #else
-    logf("STOP: no payload handoff");
+    shim_logf("STOP: no payload handoff");
     for (;;) __asm__ volatile("wfe");
 #endif
 }
@@ -571,8 +575,8 @@ static int load_xnu(const u8 *dtb, u32 dtb_size, u64 initrd_start,
         return -30;
     if (!range_in_ram(p.phys_base, p.mem_size)) return -31;
 
-    logf("XNU payload: %d bytes, %d segments", (u64)file_size, (u64)p.nsegs);
-    logf("XNU memory: PA=%x VA=%x size=%x", p.phys_base, p.virt_base, p.mem_size);
+    shim_logf("XNU payload: %d bytes, %d segments", (u64)file_size, (u64)p.nsegs);
+    shim_logf("XNU memory: PA=%x VA=%x size=%x", p.phys_base, p.virt_base, p.mem_size);
 
     u64 max_end_va = p.virt_base;
     int entry_found = 0;
@@ -616,7 +620,7 @@ static int load_xnu(const u8 *dtb, u32 dtb_size, u64 initrd_start,
         u64 copied = align_up(seg.file_size, 8);
         if (seg.vmsize > copied) zero_words(dst + copied, seg.vmsize - copied);
         __asm__ volatile("dsb sy" ::: "memory");
-        logf("segment %d: PA=%x file=%x vm=%x", (u64)i, dst, seg.file_size, seg.vmsize);
+        shim_logf("segment %d: PA=%x file=%x vm=%x", (u64)i, dst, seg.file_size, seg.vmsize);
     }
 
     copy_words(adt_pa, file + p.adt_off, p.adt_size);
@@ -663,8 +667,8 @@ static int load_xnu(const u8 *dtb, u32 dtb_size, u64 initrd_start,
     u64 entry_delta = p.entry_va - p.virt_base;
     if (entry_delta >= p.mem_size || p.phys_base > (u64)-1 - entry_delta) return -41;
     u64 entry_pa = p.phys_base + entry_delta;
-    logf("boot_args rev2: PA=%x ADT=%x+%x", boot_args_pa, adt_pa, p.adt_size);
-    logf("XNU entry: PA=%x x0=%x", entry_pa, boot_args_pa);
+    shim_logf("boot_args rev2: PA=%x ADT=%x+%x", boot_args_pa, adt_pa, p.adt_size);
+    shim_logf("XNU entry: PA=%x x0=%x", entry_pa, boot_args_pa);
 #if XNU_PAYLOAD
     psci_start_reset_timer();
 #endif
@@ -673,7 +677,7 @@ static int load_xnu(const u8 *dtb, u32 dtb_size, u64 initrd_start,
 #elif WDT_DISABLE_AT_HANDOFF
     wdt_disable();
 #endif
-    logf("HANDOFF: MMU off, caches off, secondaries untouched (cpu1 has the "
+    shim_logf("HANDOFF: MMU off, caches off, secondaries untouched (cpu1 has the "
          "reset timer)");
     transfer_to_payload(entry_pa, boot_args_pa);
 }
@@ -710,10 +714,10 @@ static __attribute__((noreturn)) void test_payload_return(struct test_boot_args 
              (a->payload_sctlr & (1u | 4u | 0x1000u)) == 0 &&
              a->payload_currentel == 4 && a->payload_start == TEST_PAYLOAD_BASE;
     if (ok) {
-        logf("HANDOFF PASS: payload ran, EL1, MMU/caches off, x0=boot_args");
+        shim_logf("HANDOFF PASS: payload ran, EL1, MMU/caches off, x0=boot_args");
         finish_test_attempt("test passed");
     }
-    logf("HANDOFF FAIL: test payload ABI mismatch");
+    shim_logf("HANDOFF FAIL: test payload ABI mismatch");
     finish_test_attempt("test failed; ramoops preserved");
 }
 
@@ -741,8 +745,8 @@ static int load_test_payload(const u8 *dtb, u32 dtb_size, u64 is, u64 ie, u64 sh
     test_args.payload_start = TEST_PAYLOAD_BASE;
     test_args.payload_size = payload_size;
     test_args.return_address = (u64)test_payload_return;
-    logf("test payload: PA=%x size=%d CRC verified", TEST_PAYLOAD_BASE, (u64)payload_size);
-    logf("HANDOFF: test entry=%x x0=%x", TEST_PAYLOAD_BASE, (u64)&test_args);
+    shim_logf("test payload: PA=%x size=%d CRC verified", TEST_PAYLOAD_BASE, (u64)payload_size);
+    shim_logf("HANDOFF: test entry=%x x0=%x", TEST_PAYLOAD_BASE, (u64)&test_args);
     transfer_to_payload(TEST_PAYLOAD_BASE, (u64)&test_args);
 }
 #endif
@@ -754,24 +758,29 @@ void shim_main(u64 dtb_address, u64 x1, u64 x2, u64 x3, u64 shim_base)
     (void)x3;
     ramoops_init();
     console_init();
-    logf("ios-kl7 shim v0.10.0");
-    logf("console: framebuffer + ramoops");
+    shim_logf("ios-kl7 shim v0.10.0");
+    shim_logf("console: framebuffer + ramoops");
     wdt_report("entry");
-    logf("entry: DTB=%x shim=%x size=%x", dtb_address, shim_base, (u64)(_end - _start));
+    shim_logf("entry: DTB=%x shim=%x size=%x", dtb_address, shim_base, (u64)(_end - _start));
 
     const u8 *dtb = (const u8 *)dtb_address;
     u32 dtb_size = 0;
     if (!dtb_header(dtb, &dtb_size)) fail("invalid FDT header", -1);
     int rc = memmap_parse_dtb(dtb, &memory_map);
     if (rc) fail("cannot parse FDT memory map/reservations", rc);
-    logf("DTB: size=%d RAM=%d reserved=%d no-map=%d FDT-rsv=%d",
+    shim_logf("DTB: size=%d RAM=%d reserved=%d no-map=%d FDT-rsv=%d",
          (u64)dtb_size, (u64)memory_map.nram, (u64)memory_map.nreserved,
          (u64)memory_map.nnomap, (u64)memory_map.nfdt_reserved);
+
+#if GPU_BRINGUP
+    rc = gpu_bringup(dtb, dtb_size);
+    if (rc) fail("GPU bring-up failed", rc);
+#endif
 
     u64 initrd_start = 0, initrd_end = 0;
     rc = get_initrd(dtb, dtb_size, &initrd_start, &initrd_end);
     if (rc) fail("initrd range missing, malformed, or outside RAM", rc);
-    logf("initrd: %x..%x size=%x", initrd_start, initrd_end, initrd_end - initrd_start);
+    shim_logf("initrd: %x..%x size=%x", initrd_start, initrd_end, initrd_end - initrd_start);
 
     const loader_u8 *payload_file = 0;
     u32 payload_file_size = 0;
@@ -779,7 +788,7 @@ void shim_main(u64 dtb_address, u64 x1, u64 x2, u64 x3, u64 shim_base)
     rc = loader_cpio_find_file((const loader_u8 *)initrd_start, initrd_end - initrd_start,
                                XNU_PAYLOAD_NAME, &payload_file, &payload_file_size);
     if (rc || !payload_file) fail("SWEETXNU container not found in CPIO", rc);
-    logf("CPIO: %s size=%d", XNU_PAYLOAD_NAME, (u64)payload_file_size);
+    shim_logf("CPIO: %s size=%d", XNU_PAYLOAD_NAME, (u64)payload_file_size);
     rc = load_xnu(dtb, dtb_size, initrd_start, initrd_end, shim_base,
                   payload_file, payload_file_size);
     fail("XNU handoff preparation failed", rc);
@@ -787,7 +796,7 @@ void shim_main(u64 dtb_address, u64 x1, u64 x2, u64 x3, u64 shim_base)
     rc = loader_cpio_find_file((const loader_u8 *)initrd_start, initrd_end - initrd_start,
                                TEST_PAYLOAD_NAME, &payload_file, &payload_file_size);
     if (rc || !payload_file) fail("test payload not found in CPIO", rc);
-    logf("CPIO: %s size=%d", TEST_PAYLOAD_NAME, (u64)payload_file_size);
+    shim_logf("CPIO: %s size=%d", TEST_PAYLOAD_NAME, (u64)payload_file_size);
     rc = load_test_payload(dtb, dtb_size, initrd_start, initrd_end, shim_base,
                            payload_file, payload_file_size);
     fail("test payload handoff failed", rc);
