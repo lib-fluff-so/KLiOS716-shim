@@ -331,8 +331,13 @@ console's own framebuffer:
   is why the shader copy loops now use `ARRAY_SIZE`;
 * the triangle spans x 135..945, y 304..2131 on the panel;
 * console output is suppressed (`log_console_enabled = 0`) before the draw so
-  no text lands on top, and the image is held for 240 s with the watchdog
-  petted.
+  no text lands on top, and the image is held for `PANEL_HOLD` seconds (1 by
+  default, `make PANEL_HOLD=<n>` to override) with the watchdog petted;
+* a `PANEL_DEMO=1` build skips the job battery, the matrix and the 512x512
+  probes (`if (!PANEL_DEMO)` in `gpu_bringup`), so the image appears within
+  about a second of boot instead of after ~10 s of tests.  The skipped code is
+  discarded at compile time, which is why the panel `shim_b.img` is ~28 KiB
+  (kernel 18,982 B) against ~32 KiB for the full battery build.
 
 ## NEXT
 1. DONE: ACP fix built, flashed and verified — 16/16 jobs complete, no 0x58.
@@ -347,6 +352,6 @@ console's own framebuffer:
    is the only known-good encoding template.  Prefer generating the programs
    with Mesa's Valhall compiler (build a host tool from `mesa-ref`, do not
    edit it) over hand-encoding.
-5. Optional visible step: point the RT at the real panel framebuffer
-   `0xFDFFF000` (stride 4352, 1080x2436), map `0xFDE00000..0xFE000000`, hold
-   the image briefly before reset.
+5. DONE: panel demo renders the triangle on the real display
+   (`0xFDFFF000`, stride 4352, 1080x2436); the image is now held 1 s.
+6. NEXT: XNU SweetMali kext (panel demo is the last shim-only milestone).
