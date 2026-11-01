@@ -183,7 +183,6 @@ watchdog did a **cold** reset.  The test build has no cpu1 reset timer (it is
   `drivers/gpu/mediatek/{gpu_mali,gpufreq,gpueb,gpu_bm}`.
 - `/home/fluff_/kl7/RECOVERY-NOTES.txt`: flashing/warm-reset/ramoops ONLY
   (do NOT use its GPU facts).
-- Latest ramoops: `/tmp/opencode/ramoops-gpuzero7.txt` (all 16 cases js=58).
 
 ## Side tasks / user requests
 - DONE: framebuffer console is now wrap-around, no scroll (`src/console.c`):
@@ -213,59 +212,35 @@ This matches mainline `panfrost_job_get_slot()` exactly:
 JS0: fragment jobs.  JS1: vertex/tiler jobs.  JS2: compute jobs.
 ```
 So **a MALLOC_VERTEX (type 11) IDVS job must be submitted on JS slot 1**, and
-a fragment job on slot 0. Matrix #1 and the first reference tests all used
-slot 0, which is why every type-11 job (even header-only) answered
-`JS_STATUS=0x58 DATA_INVALID_FAULT` regardless of its contents: the slot
-rejects the type before reading the payload.
+a fragment job on slot 0.  Submitting type 11 on slot 0 (or any slot whose
+feature mask lacks tiler bit 7) answers `JS_STATUS=0x58 DATA_INVALID_FAULT`
+regardless of its contents: the slot rejects the type before reading the
+payload.
 
-Hardware confirmation (matrix #2, one boot, 20 cases, fresh reset per case):
-
-| case | slots/sections | result |
-|---|---|---|
-| `s0_full` | full job, slot 0 | `v=58` |
-| `s2_full` | full job, slot 2 | `v=58` |
-| `s1_hdr`  | header only, slot 1 | **`v=0` PASS** |
-| `s1_prim` | + PRIMITIVE, slot 1 | **`v=0` PASS** |
-| `s1_inst` | + INSTANCE/ALLOCATION | `v=58` |
-| `s1_tiler`/`s1_draw`/`s1_full` | complete, slot 1 | `v=58` |
-
-Descriptor alignment, JS_CONFIG, affinity, flush reduction, SHADER_CONFIG
-(0 / SC_VAR_ALGORITHM / TLS hash / attribute bits) and JM_CONFIG (0 /
-IDVS group size 0x3f) make no difference once the type is on slot 1.
+Descriptor alignment, JS_CONFIG, affinity, flush reduction, SHADER_CONFIG and
+JM_CONFIG make no difference once the type is on slot 1.
 
 Gotcha found while instrumenting: `JOB_INT_RAWSTAT` uses bit pairs
 `MK_JS_MASK(j) = 0x10001 << j` (bit j = done, bit j+16 = error).  Waiting on
-`0x10001` for a slot-1 job never fires, so the first slot-1 matrix "timed
-out" and the fault pointer was never printed.
+`0x10001` for a slot-1 job never fires.
 
 ## The vertex shader environment's Thread storage must be non-NULL (SOLVED)
 
-Matrix #3 (28 cases, one boot) delta-debugged the complete slot-1 job:
+Delta-debugging the complete slot-1 job (one fresh reset per case) showed:
 
-| case | change | result |
-|---|---|---|
-| `a_all` | complete job, allocation = 16 | `v=58 ex=160258 fp=0` |
-| `a_ni` | minus INSTANCE/ALLOCATION | **`v=0`** (instance count 0: nothing to run) |
-| `b_pos_i` | PRIM+INST+POS | `v=58 ex=58 fp=<job>` |
-| `d_a0` | complete job, ALLOCATION **word = 0** | **`v=0`** |
-| `d_a1..d_a64` | allocation 1/4/8/16/32/64 | `v=58` |
-| `d_attr16`, `d_both16` | attribute stride 16 | `v=58` |
+- a header-only or primitive-only job completes; a nonzero allocation makes
+  the hardware launch the position shader, which then faults with
+  `DATA_INVALID_FAULT` (`0x58`, access type READ, fault pointer 0) until the
+  shader environment is valid;
+- filling **Position Thread storage** (`ptls`) is what makes it complete.
+  Resources / FAU are irrelevant for these shaders (Mesa always passes
+  `T.gpu | nr_tables`, so the shim now does too).  The vertex job then
+  completes and the tiler runs.
 
-So the job is structurally fine and any nonzero allocation stride makes the
-hardware launch the position shader; the fault is then "DATA_INVALID (0x58),
-access type READ (bits 8-9 = 2), fault pointer 0" -> a descriptor at address 0.
-
-Matrix #4 (14 cases) filled the Shader Environment pointers one at a time:
-
-| case | field made non-zero | result |
-|---|---|---|
-| `g_base`, `g_pres`, `g_fres`, `g_bres`, `g_presnc`, `g_pressm`, `g_ftls`, `g_pfau`, `g_ffau` | one pointer each | `v=58 ex=160258` |
-| **`g_ptls`** | **POSITION Thread storage** | **`v=0`** |
-| `g_all`, `g_allnc`, `g_allsm`, `g_phres` | everything | `v=0` |
-
-`Thread storage` is the one that matters; Resources/FAU are irrelevant for
-these shaders (although Mesa always passes `T.gpu | nr_tables`, so the shim
-now does too).  The vertex job then completes and the tiler runs.
+The fault was the NULL Thread-storage pointer, **not** the vertex attribute
+stride.  (Old experiment notes blamed `0x58` on attribute stride 16; that was
+disinformation.  On this path `0x58` came only from the ACP, the NULL TLS
+pointer, and the missing DCD -- see the sections around this one.)
 
 Note the `ex` bit fields: low byte = JS_STATUS code (0x58 DATA_INVALID),
 bits 8-9 = access type (2 = READ), and the fault pointer is the offending
@@ -274,11 +249,10 @@ signature (e.g. no tiler pointer / no DRAW while an allocation is requested).
 
 ## The DCD depth/stencil descriptor is mandatory (SOLVED: the triangle renders)
 
-Matrix #6 showed the fragment job completing only when the tiler context's
-polygon list was zeroed (`j_pl0`) or the FBD tiler pointer was zeroed
-(`j_til0`) -- i.e. whenever the fragment pass had no tiles, and therefore no
-fragment shader, to run.  Every case that actually executed the FS hung
-(`JS_STATUS=8`, ACTIVE) after raising an MMU fault `0x7002c1`
+The fragment job completed only when the tiler context's polygon list or the
+FBD tiler pointer was zeroed -- i.e. whenever the fragment pass had no tiles,
+and therefore no fragment shader, to run.  Every case that actually executed
+the FS hung (`JS_STATUS=8`, ACTIVE) after raising an MMU fault `0x7002c1`
 (translation fault level 0, access type READ, address 0).
 
 The missing descriptor is the **Depth/stencil** pointer in the DCD
@@ -298,16 +272,11 @@ pan_pack(&p, DEPTH_STENCIL, cfg) { ... zsa defaults, depth/stencil disabled ... 
 masks 0xff, word 4 = depth cull + clamp [0,1] + source fixed-function +
 depth function Always.)
 
-Matrix #7 (8 cases, one boot):
-
-| case | change | result |
-|---|---|---|
-| `m_ctl` | no D/S descriptor | `v=0 f=8` (hangs, as before) |
-| **`m_ds`** | **D/S descriptor added** | **`v=0 f=0 px=ffff4d1a/ffff4d1a/ff000000`** |
-| `m_dsall` | plus every env pointer | `v=0 f=0`, same pixels |
-| `m_dstri` | frag bounds = the triangle's tiles | renders |
-| `m_ds1t` | frag bounds = one tile | completes |
-| `m_env`, `m_h128`, `m_c256` | dumps / 128 MiB heap / 256 KiB chunks | all render |
+Without the D/S descriptor the fragment job hangs (`v=0 f=8`); with it added
+the job completes (`v=0 f=0`) and renders
+`px=ffff4d1a/ffff4d1a/ff000000`.  Fragment bounds = the triangle's tiles or a
+single tile both render, and env dumps / a 128 MiB heap / 256 KiB chunks all
+render too.
 
 `px=ffff4d1a` is exactly the fragment shader's (1.0, 0.30, 0.10, 1.0) in
 ARGB32 memory order (R=0xff G=0x4d B=0x1a), and `ff000000` is the clear
