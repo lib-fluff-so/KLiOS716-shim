@@ -77,20 +77,102 @@ build_vs(void)
 
 /* Fragment shader: constant colour to render target 0. */
 static nir_shader *
-build_fs(void)
+build_fs_colour(const char *name, float r, float g, float bl)
 {
    const nir_shader_compiler_options *opts =
       pan_get_nir_shader_compiler_options(ARCH, MESA_SHADER_FRAGMENT, false);
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, opts,
-                                                  "fs_const");
+                                                  "%s", name);
    nir_shader *s = b.shader;
 
    nir_variable *out = nir_variable_create(s, nir_var_shader_out,
                                            glsl_vec4_type(), "frag_color");
    out->data.location = FRAG_RESULT_DATA0;
 
-   nir_def *color = nir_imm_vec4(&b, 1.0f, 0.30f, 0.10f, 1.0f);
+   nir_def *color = nir_imm_vec4(&b, r, g, bl, 1.0f);
    nir_store_var(&b, out, color, 0xf);
+
+   return s;
+}
+
+static nir_shader *
+build_fs(void)
+{
+   return build_fs_colour("fs_const", 1.0f, 0.30f, 0.10f);
+}
+
+/* C1: a colour nothing else in the kernel writes, so reading a pixel back
+ * names the fragment shader that produced it (ARGB32 0xff0000ff). */
+static nir_shader *
+build_fs_blue(void)
+{
+   return build_fs_colour("fs_blue", 0.0f, 0.0f, 1.0f);
+}
+
+/* C1: the same raw-vertex-id triangle trick as build_vs(), moved so that it
+ * covers a *different* part of the panel.  With the panel viewport that is
+ * baked into these shaders (scale 540,-1218, offset 540,1218, i.e. a
+ * 1080x2436 framebuffer) the three vertices land on window coordinates
+ * (col,row) (0,2314) (270,2314) (135,1949), so the pixel pattern the kernel
+ * probes -- nothing at row 1000/1900, blue at row 2300 col 60 -- is a
+ * statement about which vertex shader ran. */
+static nir_shader *
+build_vs_off(void)
+{
+   const nir_shader_compiler_options *opts =
+      pan_get_nir_shader_compiler_options(ARCH, MESA_SHADER_VERTEX, false);
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, opts,
+                                                  "vs_off");
+   nir_shader *s = b.shader;
+
+   nir_variable *pos = nir_variable_create(s, nir_var_shader_out,
+                                           glsl_vec4_type(), "gl_Position");
+   pos->data.location = VARYING_SLOT_POS;
+
+   nir_def *vid = nir_load_raw_vertex_id(&b);
+
+   nir_def *is1 = nir_ieq_imm(&b, vid, 1);
+   nir_def *is2 = nir_ieq_imm(&b, vid, 2);
+
+   nir_def *x = nir_bcsel(&b, is2,
+                          nir_imm_float(&b, -0.75f),
+                          nir_bcsel(&b, is1,
+                                    nir_imm_float(&b, -0.5f),
+                                    nir_imm_float(&b, -1.0f)));
+   nir_def *y = nir_bcsel(&b, is2,
+                          nir_imm_float(&b, -0.6f),
+                          nir_imm_float(&b, -0.9f));
+
+   nir_def *p = nir_vec4(&b, x, y, nir_imm_float(&b, 0.0f),
+                         nir_imm_float(&b, 1.0f));
+
+   nir_store_var(&b, pos, p, 0xf);
+
+   return s;
+}
+
+/* Triangle whose vertex positions come from vertex attribute 0 (vec4).
+ * This is the first shader that actually fetches vertex data through the
+ * attribute table instead of inventing coordinates from VERTEX_ID. */
+static nir_shader *
+build_vs_attr(void)
+{
+   const nir_shader_compiler_options *opts =
+      pan_get_nir_shader_compiler_options(ARCH, MESA_SHADER_VERTEX, false);
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, opts,
+                                                  "vs_attr");
+   nir_shader *s = b.shader;
+
+   nir_variable *in = nir_variable_create(s, nir_var_shader_in,
+                                          glsl_vec4_type(), "position");
+   in->data.location = VERT_ATTRIB_GENERIC0;
+
+   nir_variable *pos = nir_variable_create(s, nir_var_shader_out,
+                                           glsl_vec4_type(), "gl_Position");
+   pos->data.location = VARYING_SLOT_POS;
+
+   nir_def *p = nir_load_var(&b, in);
+   nir_store_var(&b, pos, p, 0xf);
 
    return s;
 }
@@ -199,6 +281,21 @@ assemble(struct util_dynarray *bin, const char *name)
    fclose(f);
 }
 
+/* Matches pan_nir_lower_res_indices.c (va_lower_input_intrin) in the gallium
+ * driver: vertex inputs are resolved through PAN_TABLE_ATTRIBUTE, so the
+ * handle baked into the shader is (table << 24) | attribute_index. */
+static bool
+set_attr_base(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_input)
+      return false;
+
+   nir_intrinsic_set_base(intr, (1u << 24) | nir_intrinsic_base(intr));
+   return true;
+}
+
+static bool g_attr_inputs;
+
 static void
 compile_one(nir_shader *s, const struct pan_compile_inputs *inputs,
             const char *name, const char *binpath, bool is_vs)
@@ -214,8 +311,15 @@ compile_one(nir_shader *s, const struct pan_compile_inputs *inputs,
    else
       nir_assign_io_var_locations(s, nir_var_shader_out);
 
+   if (is_vs && g_attr_inputs)
+      nir_assign_io_var_locations(s, nir_var_shader_in);
+
    NIR_PASS(_, s, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
             glsl_type_size, nir_lower_io_use_interpolated_input_intrinsics);
+
+   if (is_vs && g_attr_inputs)
+      NIR_PASS(_, s, nir_shader_intrinsics_pass, set_attr_base,
+               nir_metadata_control_flow, NULL);
 
    /* Build the VS varying layout from the lowered NIR (required by the
     * compiler for vertex shaders). */
@@ -295,6 +399,21 @@ main(int argc, char **argv)
    nir_shader *vs = build_vs();
    compile_one(vs, &inputs, "vs_code",
                argc > 2 ? argv[2] : NULL, true);
+
+   nir_shader *vs_attr = build_vs_attr();
+   g_attr_inputs = true;
+   compile_one(vs_attr, &inputs, "vs_attr_code",
+               argc > 3 ? argv[3] : NULL, true);
+   g_attr_inputs = false;
+
+   /* C1: shaders the kernel never had before. */
+   nir_shader *fs_blue = build_fs_blue();
+   compile_one(fs_blue, &inputs, "fs_blue_code",
+               argc > 4 ? argv[4] : NULL, false);
+
+   nir_shader *vs_off = build_vs_off();
+   compile_one(vs_off, &inputs, "vs_off_code",
+               argc > 5 ? argv[5] : NULL, true);
 
    glsl_type_singleton_decref();
    ralloc_free(mem_ctx);

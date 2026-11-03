@@ -23,6 +23,12 @@ typedef __builtin_va_list va_list;
 #ifndef XNU_PAYLOAD
 #define XNU_PAYLOAD 0
 #endif
+/* The cpu1 reset timer occupies cpu1, so XNU's own PSCI CPU_ON for cpu1
+ * returns ALREADY_ON (-4) and SweetCPU.cpp panics "cpu1 NOT alive".
+ * Keep it OFF for XNU_PAYLOAD boots; it exists only as a shim-test watchdog. */
+#ifndef PSCI_RESET_TIMER
+#define PSCI_RESET_TIMER 0
+#endif
 #ifndef AUTO_REBOOT_TEST
 #if XNU_PAYLOAD
 #define AUTO_REBOOT_TEST 0
@@ -260,7 +266,7 @@ static __attribute__((unused)) void wdt_arm(u32 ticks)
 #define PSCI_RESET_CPU_MPIDR 0x100UL   /* cpu1: Aff1 = 1 */
 #define PSCI_RESET_DELAY_S   50u
 
-#if XNU_PAYLOAD
+#if XNU_PAYLOAD && PSCI_RESET_TIMER
 static u64 psci_smc(u64 fn, u64 a1, u64 a2, u64 a3)
 {
     register u64 x0 __asm__("x0") = fn;
@@ -300,7 +306,7 @@ static void psci_start_reset_timer(void)
     shim_logf("psci cpu_on(mpidr=%x entry=%x) -> %x", PSCI_RESET_CPU_MPIDR,
          entry, rc);
 }
-#endif /* XNU_PAYLOAD */
+#endif /* XNU_PAYLOAD && PSCI_RESET_TIMER */
 
 #if WDT_DISABLE_AT_HANDOFF
 static __attribute__((unused)) void wdt_disable(void)
@@ -671,7 +677,7 @@ static int load_xnu(const u8 *dtb, u32 dtb_size, u64 initrd_start,
     u64 entry_pa = p.phys_base + entry_delta;
     shim_logf("boot_args rev2: PA=%x ADT=%x+%x", boot_args_pa, adt_pa, p.adt_size);
     shim_logf("XNU entry: PA=%x x0=%x", entry_pa, boot_args_pa);
-#if XNU_PAYLOAD
+#if XNU_PAYLOAD && PSCI_RESET_TIMER
     psci_start_reset_timer();
 #endif
 #if WDT_TIMEOUT_AT_HANDOFF
@@ -679,8 +685,12 @@ static int load_xnu(const u8 *dtb, u32 dtb_size, u64 initrd_start,
 #elif WDT_DISABLE_AT_HANDOFF
     wdt_disable();
 #endif
+#if XNU_PAYLOAD && PSCI_RESET_TIMER
     shim_logf("HANDOFF: MMU off, caches off, secondaries untouched (cpu1 has the "
          "reset timer)");
+#else
+    shim_logf("HANDOFF: MMU off, caches off, secondaries untouched");
+#endif
     transfer_to_payload(entry_pa, boot_args_pa);
 }
 #endif
