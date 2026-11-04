@@ -9,14 +9,15 @@ it and puts sweetf1=<phys>,<size> on the command line.  Format (little endian):
       zero padding to a 4-byte boundary }
 
 Usage:
-  mkf1blob.py OUT --test f1_test --plist com.sweet.f1.plist [--dylib libdrm.2.dylib]
-                  [--file /var/root/libOSMesa.8.dylib=libOSMesa.8.dylib ...]
+  mkf1blob.py OUT [--test f1_test] [--plist com.sweet.f1.plist]
+                  [--dylib libdrm.2.dylib]
+                  [--file /var/root/libOSMesa.8.dylib=libOSMesa.8.dylib:755 ...]
 
-The test binary, the LaunchDaemon plist and the dylib have fixed install paths
-(/var/root/f1_test, /System/Library/LaunchDaemons/com.sweet.f1.plist,
-/var/root/libdrm.2.dylib).  --file installs any other file at an absolute path,
-which is what the Mesa dylib and its consumers need; the kernel installer has
-written arbitrary absolute paths since F1.
+--test, --plist and --dylib install at their fixed F1 paths (/var/root/f1_test,
+/System/Library/LaunchDaemons/com.sweet.f1.plist, /var/root/libdrm.2.dylib).
+--file installs any file at an absolute path with an optional octal mode
+(default 0644); the kernel installer has written arbitrary absolute paths
+since F1.  A payload can carry up to 8 files and 32 MiB (patches 0123/0129).
 """
 import argparse
 import struct
@@ -40,17 +41,18 @@ def entry(path: str, mode: int, data: bytes) -> bytes:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("output", type=Path)
-    ap.add_argument("--test", required=True, type=Path)
-    ap.add_argument("--plist", required=True, type=Path)
+    ap.add_argument("--test", type=Path)
+    ap.add_argument("--plist", type=Path)
     ap.add_argument("--dylib", type=Path)
     ap.add_argument("--file", action="append", default=[], metavar="DEST=LOCAL[:MODE]",
                     help="install LOCAL at absolute DEST (mode defaults to 0644)")
     a = ap.parse_args()
 
-    files = [
-        (TEST_PATH, 0o755, a.test.read_bytes()),
-        (PLIST_PATH, 0o644, a.plist.read_bytes()),
-    ]
+    files = []
+    if a.test:
+        files.append((TEST_PATH, 0o755, a.test.read_bytes()))
+    if a.plist:
+        files.append((PLIST_PATH, 0o644, a.plist.read_bytes()))
     if a.dylib:
         files.append((DYLIB_PATH, 0o755, a.dylib.read_bytes()))
 
