@@ -54,9 +54,9 @@ def check(path):
     assert u32(chosen, 'embedded-panic-log-size') == 0x100000
 
     mmap = child(chosen, 'memory-map')
-    rd_pa, rd_size = struct.unpack('<2Q', mmap.prop('RAMDisk'))
-    assert (rd_pa, rd_size) == (0x147000000, 0x2000)
-    assert mmap.prop('RAMDisk1') is None
+    # v0129.adt's memory-map carries no RAMDisk: the root comes from the UFS
+    # partition (kl7ufs=1 SYSTEM_PART=iosroot), not from a ramdisk image.
+    assert mmap.prop('RAMDisk') is None
 
     defaults = child(root, 'defaults')
     assert u32(defaults, 'kern.vm_compressor') == 2
@@ -73,7 +73,9 @@ def check(path):
 
     ufs = child(root, 'kl7-ufs')
     assert ufs.prop('compatible') == b'mediatek,mt8183-ufshci\0'
-    assert struct.unpack('<2Q', ufs.prop('reg')) == (0x11270000, 0x2300)
+    # v0129.adt: two (addr, size) ranges with #address-cells/#size-cells = 2/2.
+    assert struct.unpack('<8I', ufs.prop('reg')) == (0x11270000, 0, 0x2300, 0,
+                                                     0x10001000, 0, 0x1000, 0)
 
     fbcon = child(root, 'kl7-fbcon')
     assert fbcon.prop('compatible') == b'tecno,kl7-framebuffer\0'
