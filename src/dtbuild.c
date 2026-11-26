@@ -28,7 +28,7 @@
 #define KL7_CORES          8
 #define KL7_SMALL_CORES    6                   /* cpu0..cpu5 are the Cortex-A55s */
 #define KL7_CLOCK_A55      1800000000ULL
-#define KL7_CLOCK_A76      2300000000ULL
+#define KL7_CLOCK_A76      2304000000ULL
 #define KL7_BUS_FREQ       100000000ULL
 #define KL7_MEM_FREQ       1866000000ULL
 
@@ -307,22 +307,41 @@ loader_u32 dtbuild_build(const struct dt_build_params *p)
     dt_prop_u32(&w, "stride", KL7_FB_STRIDE);
     dt_end(&w);
 
+    /*
+     * /cpus exactly as the A22 port's v0129.adt has it (2 Cortex-A76 at cpu6/cpu7,
+     * 6 Cortex-A55 at cpu0..cpu5).  No "small-core": with it the kernel marks
+     * those six cores as slow (l2-access-penalty) and GenericARMPE holds them
+     * back for small_cores_after=28 s, so only cpu0/cpu6/cpu7 run at first.
+     * The A22 ADT has no such property and starts all eight at once.
+     */
     dt_begin(&w, "cpus");
+    dt_prop_u32(&w, "#address-cells", 1);
+    dt_prop_u32(&w, "#size-cells", 0);
+    static const char cpu_a55_compat[] = "arm,cortex-a55\0ARM,v8";
+    static const char cpu_a76_compat[] = "arm,cortex-a76\0ARM,v8";
     for (int i = 0; i < KL7_CORES; i++) {
         char name[5] = { 'c', 'p', 'u', (char)('0' + i), 0 };
+        int small = i < KL7_SMALL_CORES;
 
         dt_begin(&w, name);
         dt_prop_str(&w, "device_type", "cpu");
-        dt_prop_str(&w, "state", i == 0 ? "running" : "waiting");
+        dt_prop(&w, "compatible", small ? cpu_a55_compat : cpu_a76_compat,
+                small ? sizeof(cpu_a55_compat) : sizeof(cpu_a76_compat));
         dt_prop_u32(&w, "reg", (unsigned int)(i << 8));
         dt_prop_u32(&w, "cpu-id", (unsigned int)i);
-        dt_prop_u64(&w, "timebase-frequency", p->timebase);
-        dt_prop_u64(&w, "fixed-frequency", p->timebase);
-        dt_prop_u64(&w, "clock-frequency", i < KL7_SMALL_CORES ? KL7_CLOCK_A55 : KL7_CLOCK_A76);
-        dt_prop_u64(&w, "bus-frequency", KL7_BUS_FREQ);
-        dt_prop_u64(&w, "memory-frequency", KL7_MEM_FREQ);
-        dt_prop_u64(&w, "peripheral-frequency", p->timebase);
-        if (i < KL7_SMALL_CORES) dt_prop_u32(&w, "small-core", 1);
+        dt_prop_u32(&w, "cluster-id", 0);
+        dt_prop_u32(&w, "cluster-type", 0);
+        dt_prop_u32(&w, "die-cluster-id", 0);
+        dt_prop_u32(&w, "cluster-core-id", (unsigned int)i);
+        dt_prop_u32(&w, "l2-cache-id", (unsigned int)i);
+        dt_prop_u32(&w, "l3-cache-id", 0);
+        dt_prop_str(&w, "state", i == 0 ? "running" : "stopped");
+        dt_prop_u32(&w, "timebase-frequency", (unsigned int)p->timebase);
+        dt_prop_u32(&w, "clock-frequency", (unsigned int)(small ? KL7_CLOCK_A55 : KL7_CLOCK_A76));
+        dt_prop_u32(&w, "bus-frequency", (unsigned int)KL7_BUS_FREQ);
+        dt_prop_u32(&w, "memory-frequency", (unsigned int)KL7_MEM_FREQ);
+        dt_prop_u32(&w, "peripheral-frequency", (unsigned int)p->timebase);
+        dt_prop_u32(&w, "fixed-frequency", (unsigned int)p->timebase);
         dt_end(&w);
     }
     dt_end(&w);

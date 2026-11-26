@@ -83,16 +83,31 @@ def check(path):
     assert u32(fbcon, 'stride') == 4352
 
     cpus = child(root, 'cpus')
+    assert u32(cpus, '#address-cells') == 1 and u32(cpus, '#size-cells') == 0
     assert len(cpus.children) == 8, f'{len(cpus.children)} CPUs'
     for i, cpu in enumerate(cpus.children):
+        small = i < 6
         assert cpu.name == f'cpu{i}'
+        assert cpu.prop('compatible') == (b'arm,cortex-a55\0ARM,v8\0' if small
+                                          else b'arm,cortex-a76\0ARM,v8\0')
         assert u32(cpu, 'reg') == i << 8
         assert u32(cpu, 'cpu-id') == i
-        assert u64(cpu, 'timebase-frequency') == 13000000
-        assert cpu.prop('state') == (b'running\0' if i == 0 else b'waiting\0')
-        assert (cpu.prop('small-core') is not None) == (i < 6)
-        clock = u64(cpu, 'clock-frequency')
-        assert clock == (2300000000 if i >= 6 else 1800000000), f'cpu{i} clock {clock}'
+        assert u32(cpu, 'cluster-id') == 0
+        assert u32(cpu, 'cluster-type') == 0
+        assert u32(cpu, 'die-cluster-id') == 0
+        assert u32(cpu, 'cluster-core-id') == i
+        assert u32(cpu, 'l2-cache-id') == i
+        assert u32(cpu, 'l3-cache-id') == 0
+        assert u32(cpu, 'timebase-frequency') == 13000000
+        assert cpu.prop('state') == (b'running\0' if i == 0 else b'stopped\0')
+        # No small-core: the A22 ADT has none, and with it GenericARMPE holds
+        # the six A55s back for 28 s (only cpu0/cpu6/cpu7 run at first).
+        assert cpu.prop('small-core') is None
+        assert u32(cpu, 'clock-frequency') == (1800000000 if small else 2304000000)
+        assert u32(cpu, 'bus-frequency') == 100000000
+        assert u32(cpu, 'memory-frequency') == 1866000000
+        assert u32(cpu, 'peripheral-frequency') == 13000000
+        assert u32(cpu, 'fixed-frequency') == 13000000
 
     arm_io = child(root, 'arm-io')
     assert struct.unpack('<3Q', arm_io.prop('ranges')) == (0, 0x0c000000, 0x14000000)
