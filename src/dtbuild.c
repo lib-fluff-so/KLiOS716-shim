@@ -290,6 +290,15 @@ loader_u32 dtbuild_build(const struct dt_build_params *p)
     dt_prop(&w, "reg", pram_reg, sizeof(pram_reg));
     dt_end(&w);
 
+    /* The physical buttons, exactly as the A22 port's v0129.adt has them. */
+    dt_begin(&w, "buttons");
+    dt_prop_u32(&w, "AAPL,phandle", 0x15);
+    static const char button_names[] = "volup\0voldown\0hold";
+    dt_prop(&w, "button-names", button_names, sizeof(button_names));
+    dt_prop_u32(&w, "home-button-type", 2);
+    dt_prop_u32(&w, "opposed-power-vol-buttons", 1);
+    dt_end(&w);
+
     /* The MT6789 UFS host, absolute (bsd/dev/redwood_kl7_ufs.c ml_io_map()s it). */
     dt_begin(&w, "kl7-ufs");
     dt_prop_str(&w, "compatible", "mediatek,mt8183-ufshci");
