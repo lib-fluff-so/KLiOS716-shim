@@ -99,9 +99,10 @@ def check(path):
     gic = child(arm_io, 'gic')
     assert gic.prop('compatible') == b'arm,gic-v3\0'
     assert struct.unpack('<4Q', gic.prop('reg')) == (0, 0x10000, 0x40000, 0x100000)
-    uart = child(arm_io, 'uart0')
-    assert struct.unpack('<2Q', uart.prop('reg')) == (0x11002000 - 0x0c000000, 0x1000)
-    assert u32(uart, 'boot-console') == 1
+    # No uart0, exactly like the A22 port's v0129.adt: a PL011 driver bound to
+    # the clock-gated MTK UART never reports transmit-ready and hangs the first
+    # kprintf character after the framebuffer console has been cleared.
+    assert not any(c.name == 'uart0' for c in arm_io.children)
 
     print(f'RESULT: device tree validated ({len(blob)} bytes, 8 CPUs, GIC 0x0c000000/0x0c040000)')
 

@@ -14,8 +14,6 @@
 #define KL7_GICD_SIZE      0x00010000ULL
 #define KL7_GICR_OFF       0x00040000ULL
 #define KL7_GICR_SIZE      0x00100000ULL
-#define KL7_UART0          0x11002000ULL
-#define KL7_UART_SIZE      0x1000ULL
 #define KL7_UFS            0x11270000ULL
 #define KL7_UFS_SIZE       0x2300ULL
 /* The panel's framebuffer, which the boot loader leaves running; the kernel's
@@ -343,13 +341,11 @@ loader_u32 dtbuild_build(const struct dt_build_params *p)
     dt_prop(&w, "reg", gic_reg, sizeof(gic_reg));
     dt_end(&w);
 
-    dt_begin(&w, "uart0");
-    dt_prop_str(&w, "device_type", "uart");
-    dt_prop_str(&w, "compatible", "mediatek,mt6577-uart");
-    unsigned long uart_reg[2] = { KL7_UART0 - KL7_SOC_BASE, KL7_UART_SIZE };
-    dt_prop(&w, "reg", uart_reg, sizeof(uart_reg));
-    dt_prop_u32(&w, "boot-console", 1);
-    dt_end(&w);
+    /* No /arm-io/uart0: exactly like the A22 port's v0129.adt.  With that node
+     * the VMAPPLE_UART probe registers a PL011 driver on the clock-gated MTK
+     * UART at 0x11002000, and its transmit_ready() never comes true -- the
+     * first kprintf character after serial_init() spins in serial_poll() for
+     * ever (the screen has just been cleared by fbcon_init()). */
 
     dt_end(&w);
     dt_end(&w);
