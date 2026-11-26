@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Checks the device tree built by src/dtbuild.c (the tree the shim hands XNU)."""
+import struct
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+import adt  # noqa: E402
+
+
+def u32(node, name):
+    value = node.prop(name)
+    assert value is not None and len(value) == 4, f'{node.name}/{name} is not u32'
+    return struct.unpack('<I', value)[0]
+
+
+def u64(node, name):
+    value = node.prop(name)
+    assert value is not None and len(value) == 8, f'{node.name}/{name} is not u64'
+    return struct.unpack('<Q', value)[0]
+
+
+def child(node, name):
+    for c in node.children:
+        if c.name == name:
+            return c
+    raise AssertionError(f'{node.name} has no child {name}')
+
+
+def check(path):
+    blob = path.read_bytes()
+    root, end = adt.parse(blob)
+    assert end == len(blob), f'tree ends at {end:#x}, file is {len(blob):#x}'
+    assert root.name == 'device-tree'
+
+    # Identity: the user space must believe it is on an iPhone X.
+    assert root.prop('model') == b'iPhone10,3\0'
+    assert root.prop('target-type') == b'D22\0'
+    assert root.prop('target-sub-type') == b'D22AP\0'
+    compat = root.prop('compatible').split(b'\0')
+    assert b'D22AP' in compat and b'iPhone10,3' in compat and b'AppleARM' in compat
+    assert u32(root, '#address-cells') == 2 and u32(root, '#size-cells') == 2
+
+    chosen = child(root, 'chosen')
+    assert u64(chosen, 'dram-base') == 0x140000000
+    assert u64(chosen, 'dram-size') == 0xffeff000
+    assert len(chosen.prop('random-seed')) == 64
+    assert u32(chosen, 'chip-id') == 0x8015
+    assert u32(chosen, 'board-id') == 0x06
+    assert u32(chosen, 'display-scale') == 3
+    assert chosen.prop('mac-address-wifi0') == bytes.fromhex('0008224b4c4d')
+    assert len(chosen.prop('nvram-proxy-data')) == 0x2000
+    assert u32(chosen, 'embedded-panic-log-size') == 0x100000
+
+    mmap = child(chosen, 'memory-map')
+    rd_pa, rd_size = struct.unpack('<2Q', mmap.prop('RAMDisk'))
+    assert (rd_pa, rd_size) == (0x147000000, 0x2000)
+    assert mmap.prop('RAMDisk1') is None
+
+    defaults = child(root, 'defaults')
+    assert u32(defaults, 'kern.vm_compressor') == 2
+
+    product = child(root, 'product')
+    assert product.prop('product-name') == b'iPhone X\0'
+    assert child(product, 'haptics').prop('closed-loop') is not None
+
+    # The platform expert panics without /options (IOPlatformExpert.cpp:1695).
+    assert child(root, 'options') is not None
+
+    pram = child(root, 'pram')
+    assert struct.unpack('<2Q', pram.prop('reg')) == (0x23feff000, 0x100000)
+
+    ufs = child(root, 'kl7-ufs')
+    assert ufs.prop('compatible') == b'mediatek,mt8183-ufshci\0'
+    assert struct.unpack('<2Q', ufs.prop('reg')) == (0x11270000, 0x2300)
+
+    fbcon = child(root, 'kl7-fbcon')
+    assert fbcon.prop('compatible') == b'tecno,kl7-framebuffer\0'
+    assert struct.unpack('<2Q', fbcon.prop('reg')) == (0xFDFFF000, 0x1FF8000)
+    assert u32(fbcon, 'width') == 1080
+    assert u32(fbcon, 'height') == 2436
+    assert u32(fbcon, 'stride') == 4352
+
+    cpus = child(root, 'cpus')
+    assert len(cpus.children) == 8, f'{len(cpus.children)} CPUs'
+    for i, cpu in enumerate(cpus.children):
+        assert cpu.name == f'cpu{i}'
+        assert u32(cpu, 'reg') == i << 8
+        assert u32(cpu, 'cpu-id') == i
+        assert u64(cpu, 'timebase-frequency') == 13000000
+        assert cpu.prop('state') == (b'running\0' if i == 0 else b'waiting\0')
+        assert (cpu.prop('small-core') is not None) == (i < 6)
+        clock = u64(cpu, 'clock-frequency')
+        assert clock == (2300000000 if i >= 6 else 1800000000), f'cpu{i} clock {clock}'
+
+    arm_io = child(root, 'arm-io')
+    assert struct.unpack('<3Q', arm_io.prop('ranges')) == (0, 0x0c000000, 0x14000000)
+    gic = child(arm_io, 'gic')
+    assert gic.prop('compatible') == b'arm,gic-v3\0'
+    assert struct.unpack('<4Q', gic.prop('reg')) == (0, 0x10000, 0x40000, 0x100000)
+    uart = child(arm_io, 'uart0')
+    assert struct.unpack('<2Q', uart.prop('reg')) == (0x11002000 - 0x0c000000, 0x1000)
+    assert u32(uart, 'boot-console') == 1
+
+    print(f'RESULT: device tree validated ({len(blob)} bytes, 8 CPUs, GIC 0x0c000000/0x0c040000)')
+
+
+def main():
+    if len(sys.argv) != 2:
+        raise SystemExit(f'usage: {Path(sys.argv[0]).name} BUILT.adt')
+    check(Path(sys.argv[1]))
+
+
+if __name__ == '__main__':
+    main()
