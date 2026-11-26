@@ -348,6 +348,11 @@ loader_u32 dtbuild_build(const struct dt_build_params *p)
 
     dt_begin(&w, "arm-io");
     dt_prop_str(&w, "device_type", "kl7-io");
+    /* Exactly the A22 port's v0129.adt value.  The platform expert's provider is this
+     * node, and hw.target (IODTPlatformExpert::getModelName) reads its "compatible":
+     * without it sysctlbyname("hw.target") is EINVAL and iOS's dyld aborts launchd. */
+    static const char arm_io_compatible[] = "tecno,kl7-io\0arm-io";
+    dt_prop(&w, "compatible", arm_io_compatible, sizeof(arm_io_compatible));
     unsigned long ranges[3] = { 0, KL7_SOC_BASE, KL7_SOC_SIZE };
     dt_prop(&w, "ranges", ranges, sizeof(ranges));
     dt_prop_u32(&w, "#address-cells", 2);

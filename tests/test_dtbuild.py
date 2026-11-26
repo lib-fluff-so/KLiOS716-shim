@@ -110,6 +110,9 @@ def check(path):
         assert u32(cpu, 'fixed-frequency') == 13000000
 
     arm_io = child(root, 'arm-io')
+    # The platform expert's provider: hw.target reads this "compatible"
+    # (IODTPlatformExpert::getModelName); the A22 port's v0129.adt has it.
+    assert arm_io.prop('compatible') == b'tecno,kl7-io\0arm-io\0'
     assert struct.unpack('<3Q', arm_io.prop('ranges')) == (0, 0x0c000000, 0x14000000)
     gic = child(arm_io, 'gic')
     assert gic.prop('compatible') == b'arm,gic-v3\0'
