@@ -5,6 +5,8 @@
 #define PAYLOAD_SEGMENT_SIZE 32u
 #define PAYLOAD_CMDLINE_OFF 0x48u
 #define PAYLOAD_SEGMENTS_OFF XNU_PAYLOAD_HEADER_SIZE
+#define PAYLOAD_V2_CMDLINE_OFF 0x58u
+#define PAYLOAD_V2_SEGMENTS_OFF XNU_PAYLOAD_V2_HEADER_SIZE
 #define MAX_CONTAINER_SIZE 0x10000000UL
 
 static loader_u32 rd32le(const loader_u8 *p)
@@ -41,7 +43,7 @@ int xnu_payload_get_segment(const struct xnu_payload_view *p,
                             loader_u32 index, struct xnu_payload_segment *out)
 {
     if (!p || !p->blob || !out || index >= p->nsegs) return -1;
-    loader_u64 off = PAYLOAD_SEGMENTS_OFF + (loader_u64)index * PAYLOAD_SEGMENT_SIZE;
+    loader_u64 off = p->segments_off + (loader_u64)index * PAYLOAD_SEGMENT_SIZE;
     if (off > p->blob_size || PAYLOAD_SEGMENT_SIZE > p->blob_size - off) return -2;
     const loader_u8 *s = p->blob + off;
     out->vmaddr = rd64le(s + 0);
@@ -61,10 +63,15 @@ int xnu_payload_parse(const loader_u8 *blob, loader_u64 blob_size,
 
     loader_u32 version = rd32le(blob + 8);
     loader_u32 nsegs = rd32le(blob + 12);
-    if (version != XNU_PAYLOAD_VERSION || !nsegs || nsegs > XNU_PAYLOAD_MAX_SEGS)
+    if ((version != XNU_PAYLOAD_VERSION && version != XNU_PAYLOAD_VERSION_V2) ||
+        !nsegs || nsegs > XNU_PAYLOAD_MAX_SEGS)
         return -3;
 
-    loader_u64 seg_table_end = PAYLOAD_SEGMENTS_OFF + (loader_u64)nsegs * PAYLOAD_SEGMENT_SIZE;
+    const loader_u32 header_size = version == XNU_PAYLOAD_VERSION_V2 ?
+        XNU_PAYLOAD_V2_HEADER_SIZE : XNU_PAYLOAD_HEADER_SIZE;
+    const loader_u32 cmdline_off = version == XNU_PAYLOAD_VERSION_V2 ?
+        PAYLOAD_V2_CMDLINE_OFF : PAYLOAD_CMDLINE_OFF;
+    loader_u64 seg_table_end = header_size + (loader_u64)nsegs * PAYLOAD_SEGMENT_SIZE;
     if (seg_table_end > blob_size) return -4;
 
     struct xnu_payload_view p;
@@ -79,15 +86,26 @@ int xnu_payload_parse(const loader_u8 *blob, loader_u64 blob_size,
     p.kernel_end = rd64le(blob + 0x30);
     p.phys_base = rd64le(blob + 0x38);
     p.mem_size = rd64le(blob + 0x40);
-    p.cmdline = blob + PAYLOAD_CMDLINE_OFF;
+    p.ramdisk_pa = version == XNU_PAYLOAD_VERSION_V2 ? rd64le(blob + 0x48) : 0;
+    p.ramdisk_size = version == XNU_PAYLOAD_VERSION_V2 ? rd64le(blob + 0x50) : 0;
+    p.cmdline = blob + cmdline_off;
+    p.segments_off = header_size;
 
+    /* A v2 container may carry no ADT at all: the shim builds the tree. */
+    if (p.adt_size == 0) {
+        if (p.adt_off != 0) return -5;
+    } else if (p.adt_off < seg_table_end || (p.adt_off & 7u) ||
+               p.adt_off > blob_size || p.adt_size > blob_size - p.adt_off) {
+        return -5;
+    }
     if (!p.virt_base || !p.phys_base || !p.mem_size ||
         (p.phys_base & (XNU_PAGE_SIZE - 1u)) ||
         (p.kernel_end & (XNU_PAGE_SIZE - 1u)) ||
-        p.adt_off < seg_table_end || (p.adt_off & 7u) || !p.adt_size ||
-        p.adt_off > blob_size || p.adt_size > blob_size - p.adt_off ||
         add_overflows(p.phys_base, p.mem_size) ||
-        add_overflows(p.virt_base, p.mem_size))
+        add_overflows(p.virt_base, p.mem_size) ||
+        (p.ramdisk_size != 0 && (add_overflows(p.ramdisk_pa, p.ramdisk_size) ||
+                                 p.ramdisk_pa < p.phys_base ||
+                                 p.ramdisk_pa + p.ramdisk_size > p.phys_base + p.mem_size)))
         return -5;
 
     /* The on-disk command line must be NUL terminated within its fixed field. */
@@ -97,6 +115,7 @@ int xnu_payload_parse(const loader_u8 *blob, loader_u64 blob_size,
     }
     if (!cmdline_terminated) return -6;
 
+    const loader_u64 data_end = p.adt_size != 0 ? p.adt_off : blob_size;
     loader_u64 max_end_va = p.virt_base;
     int entry_found = 0;
     for (loader_u32 i = 0; i < nsegs; i++) {
@@ -106,9 +125,9 @@ int xnu_payload_parse(const loader_u8 *blob, loader_u64 blob_size,
         if (!s.vmsize || s.vmaddr < p.virt_base ||
             s.file_size > s.vmsize || !round_up_8(s.file_size, &copied_span) ||
             copied_span > s.vmsize || (s.file_off & 7u) ||
-            s.file_off < seg_table_end || s.file_off > p.adt_off ||
-            s.file_size > p.adt_off - s.file_off ||
-            copied_span > p.adt_off - s.file_off ||
+            s.file_off < seg_table_end || s.file_off > data_end ||
+            s.file_size > data_end - s.file_off ||
+            copied_span > data_end - s.file_off ||
             add_overflows(s.vmaddr, s.vmsize))
             return -8;
 

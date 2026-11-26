@@ -4,8 +4,10 @@
 
 #include "loader.h"
 
-#define XNU_PAYLOAD_HEADER_SIZE 0x2a8u
+#define XNU_PAYLOAD_HEADER_SIZE 0x2a8u   /* v1: ADT after the segments */
+#define XNU_PAYLOAD_V2_HEADER_SIZE 0x2b8u /* v2: + ramdisk physical address/size */
 #define XNU_PAYLOAD_VERSION     1u
+#define XNU_PAYLOAD_VERSION_V2  2u
 #define XNU_PAYLOAD_MAX_SEGS    64u
 #define XNU_BOOT_LINE_LENGTH    608u
 #define XNU_PAGE_SIZE           0x4000u
@@ -30,7 +32,10 @@ struct xnu_payload_view {
     loader_u64 kernel_end;
     loader_u64 phys_base;
     loader_u64 mem_size;
+    loader_u64 ramdisk_pa;
+    loader_u64 ramdisk_size;
     const loader_u8 *cmdline;
+    loader_u32 segments_off;
 };
 
 /* Structural validation only: segment destinations must additionally be checked

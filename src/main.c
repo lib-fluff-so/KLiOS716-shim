@@ -14,6 +14,7 @@ typedef __builtin_va_list va_list;
 #include "memmap.h"
 #include "loader.h"
 #include "xnu_payload.h"
+#include "dtbuild.h"
 #include "log.h"
 #include "gpu.h"
 
@@ -22,6 +23,11 @@ typedef __builtin_va_list va_list;
 #endif
 #ifndef XNU_PAYLOAD
 #define XNU_PAYLOAD 0
+#endif
+/* Build the Apple device tree in C at boot (as HakiOS mtkloader does) instead
+ * of copying a prebuilt ADT from the payload. 0 keeps the blob as a fallback. */
+#ifndef DT_BUILD
+#define DT_BUILD 1
 #endif
 /* The cpu1 reset timer occupies cpu1, so XNU's own PSCI CPU_ON for cpu1
  * returns ALREADY_ON (-4) and SweetCPU.cpp panics "cpu1 NOT alive".
@@ -567,6 +573,34 @@ static int get_initrd(const u8 *dtb, u32 dtb_size, u64 *start, u64 *end)
     return 0;
 }
 
+/*
+ * ATF/GenieZone leaves ICC_CTLR_EL1.EOImode set on this board, and the core the
+ * kernel is handed off on carries that state into XNU -- the A22 loader clears
+ * it here for the same reason (mtkloader.c gic_fix_eoimode()). With EOImode set,
+ * ICC_EOIR1_EL1 -- the only EOI XNU ever writes (osfmk/arm64/gic_v3_irq.c) --
+ * merely drops the running priority: the interrupt stays *active* and is never
+ * presented again, so the kernel takes one timer interrupt and then idles for
+ * ever on its first blocking wait (a timeout or a sleep that no tick wakes).
+ * That is the "freezes after a while, on a line that moves with the build".
+ * Clear it, on the core XNU is about to run on. SRE first: ICC_CTLR_EL1 is only
+ * accessible with system-register access on.
+ */
+static void shim_fix_eoimode(void)
+{
+    u64 sre, ctlr;
+    __asm__ volatile("mrs %0, ICC_SRE_EL1" : "=r"(sre));
+    __asm__ volatile("msr ICC_SRE_EL1, %0; isb" : : "r"(sre | 1u));
+    __asm__ volatile("mrs %0, ICC_CTLR_EL1" : "=r"(ctlr));
+    if (ctlr & 2ull) {
+        shim_logf("ICC_CTLR_EL1=%x (EOImode set: clearing for XNU)", ctlr);
+        __asm__ volatile("msr ICC_CTLR_EL1, %0; isb" : : "r"(ctlr & ~2ull));
+        __asm__ volatile("mrs %0, ICC_CTLR_EL1" : "=r"(ctlr));
+        shim_logf("ICC_CTLR_EL1 -> %x", ctlr);
+    } else {
+        shim_logf("ICC_CTLR_EL1=%x (EOImode clear)", ctlr);
+    }
+}
+
 #if XNU_PAYLOAD
 static int load_xnu(const u8 *dtb, u32 dtb_size, u64 initrd_start,
                     u64 initrd_end, u64 shim_base,
@@ -610,6 +644,10 @@ static int load_xnu(const u8 *dtb, u32 dtb_size, u64 initrd_start,
     if (p.phys_base > (u64)-1 - adt_delta) return -37;
     u64 adt_pa = p.phys_base + adt_delta;
     u64 adt_span = align_up(p.adt_size, 8);
+#if DT_BUILD
+    /* The tree is assembled at boot and can be larger than the embedded blob. */
+    if (adt_span < DT_BUILD_MAX) adt_span = DT_BUILD_MAX;
+#endif
     if (!adt_span || !region_is_free(adt_pa, adt_span, (u64)dtb, dtb_size,
                                      initrd_start, initrd_end, shim_base)) return -38;
     u64 adt_va = p.virt_base + adt_delta;
@@ -631,7 +669,42 @@ static int load_xnu(const u8 *dtb, u32 dtb_size, u64 initrd_start,
         shim_logf("segment %d: PA=%x file=%x vm=%x", (u64)i, dst, seg.file_size, seg.vmsize);
     }
 
+#if DT_BUILD
+    u32 dt_len = 0;
+    {
+        struct dt_build_params dp;
+        u64 freq, ticks;
+        u8 seed[64];
+
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+        if (!freq) freq = 13000000;
+        __asm__ volatile("mrs %0, cntpct_el0" : "=r"(ticks));
+        for (u32 i = 0; i < sizeof(seed); i++)
+            seed[i] = (u8)(ticks >> (i & 7)) ^ (u8)(i * 37);
+
+        dp.dt_pa = adt_pa;
+        dp.span = (u32)adt_span;
+        dp.phys_base = p.phys_base;
+        dp.mem_size = p.mem_size;
+        dp.ramdisk_pa = p.ramdisk_pa;
+        dp.ramdisk_size = p.ramdisk_size;
+        dp.system_pa = 0;
+        dp.system_size = 0;
+        dp.timebase = freq;
+        dp.seed = seed;
+        dp.clear_pram = 1;
+        dt_len = dtbuild_build(&dp);
+    }
+    if (!dt_len) {
+        /* Out of room or a bad parameter set: the embedded ADT is the way out. */
+        if (!p.adt_size) return -44;
+        copy_words(adt_pa, file + p.adt_off, p.adt_size);
+        dt_len = (u32)p.adt_size;
+    }
+#else
     copy_words(adt_pa, file + p.adt_off, p.adt_size);
+    u32 dt_len = (u32)p.adt_size;
+#endif
     zero_words(boot_args_pa, XNU_PAGE_SIZE);
 
     struct boot_video {
@@ -666,7 +739,7 @@ static int load_xnu(const u8 *dtb, u32 dtb_size, u64 initrd_start,
     ba->Video.v_depth = 32;
     ba->machineType = 0;
     ba->deviceTreeP = adt_va;
-    ba->deviceTreeLength = (u32)p.adt_size;
+    ba->deviceTreeLength = dt_len;
     for (u32 i = 0; i < XNU_BOOT_LINE_LENGTH; i++) ba->CommandLine[i] = (char)p.cmdline[i];
     ba->bootFlags = 0;
     ba->memSizeActual = p.mem_size;
@@ -675,7 +748,8 @@ static int load_xnu(const u8 *dtb, u32 dtb_size, u64 initrd_start,
     u64 entry_delta = p.entry_va - p.virt_base;
     if (entry_delta >= p.mem_size || p.phys_base > (u64)-1 - entry_delta) return -41;
     u64 entry_pa = p.phys_base + entry_delta;
-    shim_logf("boot_args rev2: PA=%x ADT=%x+%x", boot_args_pa, adt_pa, p.adt_size);
+    shim_logf("boot_args rev2: PA=%x %s=%x+%x", boot_args_pa,
+              DT_BUILD ? "DT" : "ADT", adt_pa, dt_len);
     shim_logf("XNU entry: PA=%x x0=%x", entry_pa, boot_args_pa);
 #if XNU_PAYLOAD && PSCI_RESET_TIMER
     psci_start_reset_timer();
@@ -691,6 +765,7 @@ static int load_xnu(const u8 *dtb, u32 dtb_size, u64 initrd_start,
 #else
     shim_logf("HANDOFF: MMU off, caches off, secondaries untouched");
 #endif
+    shim_fix_eoimode();     /* the one timer interrupt per boot bug, see above */
     transfer_to_payload(entry_pa, boot_args_pa);
 }
 #endif

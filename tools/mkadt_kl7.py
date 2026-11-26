@@ -23,6 +23,15 @@ import adt  # noqa: E402
 PAGE_16K = 0x4000
 PANIC_LOG_SIZE = 0x100000
 SOC_BASE = 0x01000000
+# The A22/MT6833 device tree's own values (hakios-xnu-kernel-nicolascuaces/
+# mtkloader/mtkloader.c): the SoC window in /arm-io's "ranges" and the GIC's
+# "reg", both relative to the SoC base 0x0C000000 the same way the A22 ADT has
+# them.  The KL7 GIC sits at exactly the same place (GICD 0x0C000000, GICR
+# 0x0C040000, verified by BROM peek32), so the A22 values are used 1:1.
+A22_SOC_BASE = 0x0C000000
+A22_RANGES = (0x0, A22_SOC_BASE, 0x14000000)
+A22_GIC_REG = (0x0, 0x10000, 0x40000, 0x100000)
+A22_NVRAM_BANK_SIZE = 0x2000
 FB_W, FB_H, FB_STRIDE = 1080, 2436, 4352
 # The panel scans out a page that starts 1230 rows into the reserved region
 # (observed on device, see shim src/console.c VISIBLE_OFFSET). XNU must draw there.
@@ -273,6 +282,43 @@ def d22ap_product(path):
     raise SystemExit(f'{path}: no /product node in D22AP ADT')
 
 
+def _nvram_chrp_header(sig, name, blocks):
+    """The CHRP NVRAM header the A22 ADT builds (mtkloader.c nvram_chrp_header)."""
+    h = bytearray(16)
+    h[0] = sig
+    h[2] = blocks & 0xff
+    h[3] = (blocks >> 8) & 0xff
+    h[4:4 + len(name)] = name
+    total = h[0]
+    for i in range(2, 16):
+        total += h[i]
+    while total > 0xff:
+        total = (total & 0xff) + (total >> 8)
+    h[1] = total & 0xff
+    return bytes(h)
+
+
+def build_nvram_image(size=A22_NVRAM_BANK_SIZE):
+    """The NVRAM bank image /chosen carries, byte for byte as the A22 one.
+
+    XNU's IODTNVRAM (the platform expert's publishNVRAM) reads the bank out of
+    "nvram-proxy-data"; the phone has no NVRAM part, so the /options node is
+    backed by this image in memory.  Same construction as the A22
+    (mtkloader.c build_nvram_image): a "nvram" CHRP header, a "common" one, a
+    generation word and an Adler-32 over the bank.
+    """
+    image = bytearray(size)
+    image[0:16] = _nvram_chrp_header(0x5a, b'nvram', 0x20 // 16)
+    image[0x20:0x30] = _nvram_chrp_header(0x70, b'common', (size - 0x20) // 16)
+    struct.pack_into('<I', image, 20, 1)  # generation
+    lo, hi = 1, 0
+    for i in range(20, size):
+        lo = (lo + image[i]) % 65521
+        hi = (hi + lo) % 65521
+    struct.pack_into('<I', image, 16, (hi << 16) | lo)
+    return bytes(image)
+
+
 def node(name, props=(), children=()):
     result = adt.Node()
     result.props = [('name', 0, cstr(name))] + [(key, 0, value) for key, value in props]
@@ -299,6 +345,14 @@ def build(facts, product_adt=None, seed=None):
         ('random-seed', seed),
         ('debug-enabled', u32(1)),
         ('embedded-panic-log-size', u32(PANIC_LOG_SIZE)),
+        # NVRAM: the phone has no NVRAM part, so /options is backed by this
+        # in-memory bank image, exactly as the A22 ADT does.  Without a
+        # /options with an IODTNVRAM, IODTPlatformExpert::processTopLevel()
+        # fails its gIOOptionsEntry assertion.
+        ('nvram-bank-size', u32(A22_NVRAM_BANK_SIZE)),
+        ('nvram-bank-count', u32(1)),
+        ('nvram-current-bank', u32(0)),
+        ('nvram-proxy-data', build_nvram_image()),
         ('firmware-version', cstr('kl7-shim')),
         ('system-firmware-version', cstr('kl7-shim')),
         ('boot-manifest-hash', manifest_hash),
@@ -344,20 +398,27 @@ def build(facts, product_adt=None, seed=None):
     cpus = node('cpus', [ph(), ('#address-cells', u32(1)), ('#size-cells', u32(0))], cpu_nodes)
 
     gicd, gicr = facts['gicd'], facts['gicr']
+    # The A22/MT6833 values, 1:1: /arm-io's "ranges" fixes the SoC base at
+    # 0x0C000000 (pe_arm_get_soc_base_phys() reads its second cell), and the GIC
+    # "reg" is written relative to that base (0x0 and 0x40000).  Real hardware:
+    # GICD 0x0C000000, GICR 0x0C040000 -- the same place on the KL7.  The
+    # pristine gic_v3_irq.c adds the SoC base to a "reg" cell below 0x01000000,
+    # which is why the earlier relative-to-0x01000000 values (0x0B000000) were
+    # taken as absolute and both regions were mapped 0x01000000 too low.
     arm_io = node('arm-io', [
         ph(),
         ('device_type', cstr('kl7-io')),
         ('compatible', cstr('tecno,kl7-io') + cstr('arm-io')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-        ('ranges', u64(0, SOC_BASE, 0x100000000 - SOC_BASE)),
+        ('ranges', u64(*A22_RANGES)),
     ], [
         node('gic', [
             ph(),
             ('compatible', cstr('arm,gic-v3')),
             ('interrupt-controller', b''),
             ('virtual-timer-intid', u32(facts['virtual_timer_intid'])),
-            ('reg', u64(gicd - SOC_BASE, facts['gicd_size'], gicr - SOC_BASE, facts['gicr_size'])),
+            ('reg', u64(*A22_GIC_REG)),
         ]),
         node('wdt', [ph(), ('no-pmu', u32(1))]),
         node('disp0', [
@@ -387,7 +448,8 @@ def build(facts, product_adt=None, seed=None):
     ufs = node('kl7-ufs', [
         ph(),
         ('compatible', cstr('mediatek,mt8183-ufshci')),
-        ('reg', u64(facts['ufs'] - SOC_BASE, facts['ufs_size'])),
+        # the old XNU UFS driver ml_io_map()s reg[0] directly, with no soc base
+        ('reg', u64(facts['ufs'], facts['ufs_size'])),
     ])
 
     defaults = node('defaults', [ph(), ('no-effaceable-storage', u32(1))])
@@ -400,6 +462,11 @@ def build(facts, product_adt=None, seed=None):
     product_props = d22ap_product(product_adt)
     products = [node('product', [ph()] + product_props)] if product_props else []
     pram = node('pram', [ph(), ('reg', u64(panic_base, PANIC_LOG_SIZE))])
+    # An EMPTY /options, exactly as the A22 ADT has it.  The platform expert
+    # publishes an IODTNVRAM on /options out of the NVRAM bank /chosen carries
+    # and then asserts it exists; without the node the boot dies with
+    # "Assertion failed: gIOOptionsEntry != NULL".
+    options = node('options')
 
     return node('device-tree', [
         ph(),
@@ -410,7 +477,7 @@ def build(facts, product_adt=None, seed=None):
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, ramoops, buttons, pram] + products + [ufs])
+    ], [chosen, defaults, cpus, arm_io, fbcon, ramoops, buttons, options, pram] + products + [ufs])
 
 
 def main():

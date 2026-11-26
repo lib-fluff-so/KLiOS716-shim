@@ -16,30 +16,39 @@ PSCI_RESET_TIMER ?= 0
 XNU_KERNEL ?=
 XNU_RAMDISK ?=
 XNU_CMDLINE ?= debug=0xc serial=3 cpus=1 keepsyms=1
+XNU_DRAM ?= 0x140000000,0xffeff000
+DT_BUILD ?= 1
 D22AP_ADT ?= research/ipsw-x/d22ap.adt
 
 CFLAGS += -DRAMOOPS_LOG=$(RAMOOPS_LOG) -DXNU_PAYLOAD=$(XNU_PAYLOAD) \
           -DPSCI_RESET_TIMER=$(PSCI_RESET_TIMER) \
           -DGPU_BRINGUP=$(GPU_BRINGUP) -DPANEL_DEMO=$(PANEL_DEMO) \
-          -DPANEL_HOLD=$(PANEL_HOLD)
+          -DPANEL_HOLD=$(PANEL_HOLD) -DDT_BUILD=$(DT_BUILD)
 ifdef WDT_DISABLE_AT_HANDOFF
 CFLAGS += -DWDT_DISABLE_AT_HANDOFF=$(WDT_DISABLE_AT_HANDOFF)
+endif
+ifdef WDT_TIMEOUT_AT_HANDOFF
+CFLAGS += -DWDT_TIMEOUT_AT_HANDOFF=$(WDT_TIMEOUT_AT_HANDOFF)
 endif
 
 ifeq ($(XNU_PAYLOAD),1)
 $(OUT)/ramdisk.cpio: $(OUT)/xnu_payload.bin tools/mkramdisk.py | $(OUT)
 	python3 tools/mkramdisk.py $@ $(OUT)/xnu_payload.bin --xnu
 
-$(OUT)/kl7.adt: tools/mkadt_kl7.py tools/adt.py fdt.dtb | $(OUT)
-	python3 tools/mkadt_kl7.py $@ --dtb fdt.dtb --product-adt "$(D22AP_ADT)"
-
 ifeq ($(strip $(XNU_KERNEL)),)
 $(OUT)/xnu_payload.bin: | $(OUT)
 	@echo "error: XNU_PAYLOAD=1 requires XNU_KERNEL=/path/to/arm64 Mach-O kernelcache" >&2
 	@exit 2
+else ifeq ($(DT_BUILD),1)
+# The device tree is built by the shim at boot; the payload carries no ADT.
+$(OUT)/xnu_payload.bin: $(XNU_KERNEL) tools/mkpayload_xnu.py | $(OUT)
+	python3 tools/mkpayload_xnu.py "$(XNU_KERNEL)" --dram "$(XNU_DRAM)" $@ --cmdline "$(XNU_CMDLINE)" $(if $(strip $(XNU_RAMDISK)),--ramdisk "$(XNU_RAMDISK)")
 else
+$(OUT)/kl7.adt: tools/mkadt_kl7.py tools/adt.py fdt.dtb | $(OUT)
+	python3 tools/mkadt_kl7.py $@ --dtb fdt.dtb --product-adt "$(D22AP_ADT)"
+
 $(OUT)/xnu_payload.bin: $(XNU_KERNEL) $(OUT)/kl7.adt tools/mkpayload_xnu.py tools/adt.py | $(OUT)
-	python3 tools/mkpayload_xnu.py "$(XNU_KERNEL)" $(OUT)/kl7.adt $@ --cmdline "$(XNU_CMDLINE)" $(if $(strip $(XNU_RAMDISK)),--ramdisk "$(XNU_RAMDISK)")
+	python3 tools/mkpayload_xnu.py "$(XNU_KERNEL)" --adt $(OUT)/kl7.adt $@ --cmdline "$(XNU_CMDLINE)" $(if $(strip $(XNU_RAMDISK)),--ramdisk "$(XNU_RAMDISK)")
 endif
 else
 $(OUT)/ramdisk.cpio: $(OUT)/payload.bin tools/mkramdisk.py | $(OUT)
@@ -61,7 +70,9 @@ $(OUT)/vectors.o: src/vectors.S | $(OUT)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(OUT)/handoff.o: src/handoff.S | $(OUT)
 	$(CC) $(CFLAGS) -c $< -o $@
-$(OUT)/main.o: src/main.c src/console.h src/memmap.h src/loader.h src/xnu_payload.h src/log.h src/gpu.h src/fdt.h | $(OUT)
+$(OUT)/main.o: src/main.c src/console.h src/memmap.h src/loader.h src/xnu_payload.h src/dtbuild.h src/log.h src/gpu.h src/fdt.h | $(OUT)
+	$(CC) $(CFLAGS) -c $< -o $@
+$(OUT)/dtbuild.o: src/dtbuild.c src/dtbuild.h src/dt_identity.h src/loader.h | $(OUT)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(OUT)/fdt.o: src/fdt.c src/fdt.h | $(OUT)
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -75,7 +86,7 @@ $(OUT)/loader.o: src/loader.c src/loader.h | $(OUT)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(OUT)/xnu_payload.o: src/xnu_payload.c src/xnu_payload.h src/loader.h | $(OUT)
 	$(CC) $(CFLAGS) -c $< -o $@
-$(OUT)/shim.elf: $(OUT)/start.o $(OUT)/vectors.o $(OUT)/handoff.o $(OUT)/main.o $(OUT)/console.o $(OUT)/memmap.o $(OUT)/loader.o $(OUT)/xnu_payload.o $(OUT)/fdt.o $(OUT)/gpu.o link.ld
+$(OUT)/shim.elf: $(OUT)/start.o $(OUT)/vectors.o $(OUT)/handoff.o $(OUT)/main.o $(OUT)/console.o $(OUT)/memmap.o $(OUT)/loader.o $(OUT)/xnu_payload.o $(OUT)/dtbuild.o $(OUT)/fdt.o $(OUT)/gpu.o link.ld
 	$(LD) --gc-sections -nostdlib -T link.ld -o $@ $(filter %.o,$^)
 $(OUT)/Image: $(OUT)/shim.elf
 	$(OBJCOPY) -O binary $< $@
@@ -94,6 +105,9 @@ hosttest:
 	$(OUT)/memmaptest fdt.dtb
 	gcc -O1 -g -fsanitize=address,undefined -std=c11 -Wall -Wextra -Werror -Isrc -o $(OUT)/fdttest tests/host_fdt.c src/fdt.c
 	$(OUT)/fdttest fdt.dtb
+	gcc -O1 -g -fsanitize=address,undefined -std=c11 -Wall -Wextra -Werror -o $(OUT)/dtbuildtest tests/host_dtbuild.c src/dtbuild.c
+	$(OUT)/dtbuildtest $(OUT)/dtbuild.adt
+	python3 tests/test_dtbuild.py $(OUT)/dtbuild.adt
 
 loadertest:
 	$(MAKE) OUT=out-test XNU_PAYLOAD=0 out-test/ramdisk.cpio

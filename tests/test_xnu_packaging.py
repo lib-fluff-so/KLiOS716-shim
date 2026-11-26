@@ -101,17 +101,29 @@ def run(output_dir):
     payload_path.write_bytes(payload)
     assert payload[:8] == b'SWEETXNU'
     magic, version, nsegs = struct.unpack_from('<8sII', payload, 0)
-    assert magic == b'SWEETXNU' and version == 1 and nsegs == 2
-    virt_base, entry, adt_off, adt_size, kernel_end, phys_base, mem_size = struct.unpack_from('<7Q', payload, 0x10)
+    assert magic == b'SWEETXNU' and version == mkpayload_xnu.PAYLOAD_VERSION and nsegs == 2
+    (virt_base, entry, adt_off, adt_size, kernel_end,
+     phys_base, mem_size, rd_pa, rd_size) = struct.unpack_from('<9Q', payload, 0x10)
     assert entry == 0xfffffff007800100
     assert phys_base == 0x140000000 and mem_size == 0xffeff000
     assert (kernel_end & 0x3fff) == 0
-    assert adt_off + adt_size <= len(payload)
-    seg = struct.unpack_from('<4Q', payload, 0x2a8)
-    seg2 = struct.unpack_from('<4Q', payload, 0x2a8 + 32)
+    assert adt_off + adt_size <= len(payload) and adt_size > 0
+    assert rd_pa == 0 and rd_size == 0
+    seg_off = mkpayload_xnu.SEG_TABLE
+    seg = struct.unpack_from('<4Q', payload, seg_off)
+    seg2 = struct.unpack_from('<4Q', payload, seg_off + 32)
     assert seg[0] == 0xfffffff007800000 and seg[1] == 0x8000 and seg[3] == 0x200
     assert seg2[0] == 0xfffffff007808000 and seg2[1] == 0x4000 and seg2[3] == 0x80
     assert info['fixups'] == 0
+
+    # No ADT: the shim builds the tree at boot; DRAM comes from --dram.
+    noadt, noadt_info = mkpayload_xnu.build(str(kernel), None, 'debug=0xc rd=md0',
+                                            dram=(0x140000000, 0xffeff000))
+    amagic, aversion, ansegs = struct.unpack_from('<8sII', noadt, 0)
+    assert (amagic, aversion, ansegs) == (b'SWEETXNU', mkpayload_xnu.PAYLOAD_VERSION, 2)
+    assert struct.unpack_from('<2Q', noadt, 0x20) == (0, 0)
+    assert noadt_info['adt'] == ('0x0', 0)
+    assert noadt[0x58:0x58 + 12] == b'debug=0xc rd=md0'[:12]
 
     # Exercise the optional md0/root-ramdisk path as a third physical segment.
     root_image = output_dir / 'root.img'
@@ -121,12 +133,20 @@ def run(output_dir):
     payload_ramdisk_path.write_bytes(with_ramdisk)
     assert ramdisk_info['ramdisk'] is not None
     rmagic, rversion, rnsegs = struct.unpack_from('<8sII', with_ramdisk, 0)
-    assert (rmagic, rversion, rnsegs) == (b'SWEETXNU', 1, 3)
-    rroot, rend = adt.parse(with_ramdisk[struct.unpack_from('<Q', with_ramdisk, 0x20)[0]:])
+    assert (rmagic, rversion, rnsegs) == (b'SWEETXNU', mkpayload_xnu.PAYLOAD_VERSION, 3)
+    (_, _, radt_off, radt_size, _, _, _, rrd_pa, rrd_size) = struct.unpack_from('<9Q', with_ramdisk, 0x10)
+    assert rrd_size == 0x4000 and rrd_pa >= 0x140000000
+    rroot, rend = adt.parse(with_ramdisk[radt_off:radt_off + radt_size])
     chosen = next(n for n in rroot.children if n.name == 'chosen')
     mmap = next(n for n in chosen.children if n.name == 'memory-map')
-    rd_phys, rd_size = struct.unpack('<2Q', mmap.prop('RAMDisk'))
-    assert rd_size == 0x4000 and rd_phys >= 0x140000000
+    rd_phys, rd_size_adt = struct.unpack('<2Q', mmap.prop('RAMDisk'))
+    assert (rd_phys, rd_size_adt) == (rrd_pa, rrd_size)
+
+    # And the same ramdisk without an ADT: the shim has the address in its header.
+    noadt_rd, noadt_rd_info = mkpayload_xnu.build(str(kernel), None, 'debug=0xc rd=md0',
+                                                  str(root_image), dram=(0x140000000, 0xffeff000))
+    (_, _, _, _, _, _, _, nrd_pa, nrd_size) = struct.unpack_from('<9Q', noadt_rd, 0x10)
+    assert nrd_size == 0x4000 and nrd_pa == rrd_pa and noadt_rd_info['adt'] == ('0x0', 0)
 
     archive = mkramdisk.newc_entry(mkramdisk.XNU_PAYLOAD_NAME, payload, 1, 0o100755)
     archive += mkramdisk.newc_entry(mkramdisk.TRAILER_NAME, b'', 0, 0)
