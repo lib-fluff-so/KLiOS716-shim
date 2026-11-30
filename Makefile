@@ -10,6 +10,9 @@ OUT     ?= out
 RAMOOPS_LOG ?= 1
 GPU_BRINGUP ?= 0
 AUDIO_BRINGUP ?= 1
+# Reading the AFE registers (0x11210000) needs the AUDIO power domain up; the
+# MT6789 SPM bits are not yet known, so this stays off by default (see AUDIO.md).
+AUDIO_AFE_READ ?= 0
 PANEL_DEMO ?= 0
 PANEL_HOLD ?= 1
 XNU_PAYLOAD ?= 0
@@ -24,6 +27,7 @@ D22AP_ADT ?= research/ipsw-x/d22ap.adt
 CFLAGS += -DRAMOOPS_LOG=$(RAMOOPS_LOG) -DXNU_PAYLOAD=$(XNU_PAYLOAD) \
           -DPSCI_RESET_TIMER=$(PSCI_RESET_TIMER) \
           -DGPU_BRINGUP=$(GPU_BRINGUP) -DAUDIO_BRINGUP=$(AUDIO_BRINGUP) \
+          -DAUDIO_AFE_READ=$(AUDIO_AFE_READ) \
           -DPANEL_DEMO=$(PANEL_DEMO) \
           -DPANEL_HOLD=$(PANEL_HOLD) -DDT_BUILD=$(DT_BUILD)
 ifdef WDT_DISABLE_AT_HANDOFF
@@ -72,7 +76,7 @@ $(OUT)/vectors.o: src/vectors.S | $(OUT)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(OUT)/handoff.o: src/handoff.S | $(OUT)
 	$(CC) $(CFLAGS) -c $< -o $@
-$(OUT)/main.o: src/main.c src/console.h src/memmap.h src/loader.h src/xnu_payload.h src/dtbuild.h src/log.h src/gpu.h src/fdt.h | $(OUT)
+$(OUT)/main.o: src/main.c src/console.h src/memmap.h src/loader.h src/xnu_payload.h src/dtbuild.h src/log.h src/gpu.h src/audio.h src/fdt.h | $(OUT)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(OUT)/dtbuild.o: src/dtbuild.c src/dtbuild.h src/dt_identity.h src/loader.h | $(OUT)
 	$(CC) $(CFLAGS) -c $< -o $@
