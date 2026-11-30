@@ -20,15 +20,20 @@
  *   Step 2/3 (clocks + domain probe): open the two infracfg_ao AUDIO clock gates
  *   the vendor pm-domain driver opens before a domain is powered (see
  *   clk-mt6789-infra_ao.c: CLK_IFRAO_AUDIO, CLK_IFRAO_AUDIO_26M_BCLK), read the
- *   SPM power-status registers raw, and log the topckgen AUDIO muxes. The AUDIO
- *   power DOMAIN is NOT powered and the AFE registers (+0..+0x0c) are NOT read
- *   by default, because the MT6789 SPM AUDIO control register and status bit are
- *   not authoritatively known (see AUDIO.md). Reading the AFE before its domain
- *   is up can hang the bus (the same discipline redwood_a22audio.c uses for the
- *   MT6833 port). Build with AUDIO_AFE_READ=1 only once the domain is known up.
+ *   SPM power-status registers raw, and log the topckgen AUDIO muxes.
+ *
+ *   Step 4 (domain POWER ON, measured): the MT6789 AUDIO domain control word is
+ *   the SPM register at +0x358 and its done-bit is BIT(22) of +0x16c / +0x170 --
+ *   measured against Android's /sys/kernel/debug/regmap/dummy-md_power_o1@10006000
+ *   (off 0x1112 / 0xf83a..., on 0x000d / 0xf87a...).  audio_power_on() now runs
+ *   the mtk-pm-domains sequence on 0x358 and only reads the AFE (+0..+0x0c) once
+ *   the done-bit has acked.  Reading the AFE before the domain is up hangs the
+ *   bus (the discipline redwood_a22audio.c uses for MT6833); the topckgen and
+ *   bus-protect offsets are CITED from that A22 port (see AUDIO.md).
  *
  * Every MMIO store in this module lives in audio_power_on(), which is compiled
- * out when AUDIO_BRINGUP=0. Nothing here can fail the boot.
+ * out when AUDIO_BRINGUP=0. Nothing here can fail the boot (a domain that does
+ * not ack just stops the AFE read).
  *
  * Register addresses come from authoritative MT6789 sources:
  *   - clock gates:  Linux mainline clk-mt6789-infra_ao.c / clk-mt6789-audiosys.c
@@ -116,19 +121,59 @@ typedef unsigned long u64;
 #define AFE_CKG1_I2S1_BIT    4u
 
 /*
- * SPM power status. Always-on block, so these reads are always safe. The AUDIO
- * domain's own control register and its status bit for MT6789 are NOT known
- * (mainline has no mt6789 power-domain driver); these raw values are logged so
- * a later step can correlate them once the vendor data is measured.
+ * SPM power status AND the AUDIO domain control word.  MEASURED on MT6789
+ * against Android (2026-11-30, /sys/kernel/debug/regmap/dummy-md_power_o1@10006000):
+ *   - PWR_STATUS (0x16c) and PWR_STATUS_2ND (0x170) differ ONLY in bit 22
+ *     between "audio off" (0xf83a1bff / 0xf83a1bc3) and "audio forced on"
+ *     (0xf87a1bc3), i.e. the AUDIO done-bit is BIT(22) of 0x16c AND 0x170.
+ *   - the AUDIO control word at 0x358 reads 0x1112 when off
+ *     (ISO|CLK_DIS|SRAM_PDN|SRAM_PDN_ACK) and 0x000d when on
+ *     (RST_B|PWR_ON|PWR_ON_2ND) -- exactly the mtk-pm-domains PWR_CON pattern.
+ * 0x358 / 0x16c / 0x170 and the SRAM_PDN(8)/SRAM_PDN_ACK(12) bits are the SAME
+ * as mainline mt8195 audio (sta_mask is BIT(8) there, BIT(21) on mt8192: on
+ * MT6789 it is BIT(22), and that is measured, not copied).  Mainline has NO
+ * mt6789 power-domain driver, so 0x358/BIT(22) come from the measurement above.
  */
-#define SPM_PWR_STATUS      0x16cu
-#define SPM_PWR_STATUS2     0x170u
+#define SPM_PWR_STATUS       0x16cu
+#define SPM_PWR_STATUS2      0x170u
+#define SPM_AUDIO_CTL        0x358u   /* the AUDIO domain's PWR_CON word */
+#define SPM_AUDIO_STA_BIT    22u      /* the AUDIO done-bit in 0x16c / 0x170 */
 
-/* topckgen AUDIO muxes (read only here): cfg register + [shift:width]. */
+/* PWR_CON control bits, from mainline mtk-pm-domains.h / mtk-pm-domains.c. */
+#define SPM_RST_B_BIT        (1u << 0)
+#define SPM_ISO_BIT          (1u << 1)
+#define SPM_PWR_ON_BIT       (1u << 2)
+#define SPM_PWR_ON_2ND_BIT   (1u << 3)
+#define SPM_CLK_DIS_BIT      (1u << 4)
+#define SPM_SRAM_PDN_BIT     (1u << 8)
+#define SPM_SRAM_PDN_ACK     (1u << 12)
+
+/* topckgen AUDIO muxes (read here): cfg register + [shift:width]. */
 #define TOPCKG_AUDIO_SEL     0x080u
 #define TOPCKG_AUD_INTBUS    0x090u
 #define TOPCKG_AUD_ENGEN     0x0d0u
 #define TOPCKG_AUDIO_H       0x100u
+
+/*
+ * The AUD_INTBUS clock gate the AUDIO domain wants (A22/MT6833 reference,
+ * redwood_a22audio.c: topckgen +0x098 bit 7 clears/opens it, +0x090 bit 7 reads
+ * it).  The MT6789 clock data is not in mainline, so this offset is CITED from
+ * the A22 port for the same block, not separately measured -- logged before and
+ * after so the ring shows whether it is really the gate.
+ */
+#define TOPCKG_AUD_INTBUS_CLR 0x098u
+#define TOPCKG_AUD_INTBUS_BIT 7u
+
+/*
+ * AUDIO bus protection, in infracfg_ao.  CITED from the A22/MT6833 port
+ * (itself MT8192's TOP_AXI_PROT_EN_2): set/clr 0x718, status 0x724, AUDIO =
+ * bit 4.  NOT measured on MT6789 -- mainline has no mt6789 value -- so it is
+ * only written when the status read says the bus really is protected (0x724
+ * bit 4 == 1); otherwise nothing is written.
+ */
+#define INFRA_BUS_PROT_CLR   0x718u
+#define INFRA_BUS_PROT_STA   0x724u
+#define INFRA_BUS_PROT_AUDIO_BIT 4u
 
 static inline u32 rd32(u64 addr)
 {
@@ -229,21 +274,44 @@ static void say_pmic(const char *name, u32 reg)
 }
 
 /*
+ * Poll a register until (value & mask) == (want ? mask : 0); true on success.
+ * Used only by the writer, so it is marked unused for AUDIO_BRINGUP=0.
+ */
+static __attribute__((unused)) int poll_bits(u64 base, u32 off, u32 mask, int want, u32 *last)
+{
+    for (u32 i = 0; i < 2000u; i++) {
+        u32 v = rd32(base + off);
+        if (last) *last = v;
+        if (((v & mask) != 0) == (want != 0)) return 1;
+        udelay(50);
+    }
+    return 0;
+}
+
+/*
  * ============================================================================
  * THE WRITER.  Every MMIO store in this module is in this one function, and it
- * is compiled out when AUDIO_BRINGUP=0.  It opens the two infracfg_ao AUDIO
- * clock gates (the same stores the vendor pm-domain driver makes before a domain
- * is powered). It does NOT touch SPM (the MT6789 AUDIO control register and
- * status bit are unknown) and does NOT touch the AFE block unless AUDIO_AFE_READ
- * is set, which also asserts by hand that the domain is already up.
+ * is compiled out when AUDIO_BRINGUP=0.  It opens the infracfg_ao AUDIO clock
+ * gates (measured), opens the topckgen AUD_INTBUS gate (A22/MT6833 offset,
+ * cited), then powers the AUDIO domain ON using the MEASURED MT6789 control
+ * word (SPM 0x358, done-bit BIT(22) of 0x16c/0x170) with the mtk-pm-domains
+ * sequence.  It returns 1 only when the done-bit really acked, and only then is
+ * the domain considered safe to read.  No AFE register is ever written (the
+ * vendor only writes them later, at runtime resume) -- this just makes reading
+ * them not hang.
  * ============================================================================
  */
-static void audio_power_on(u64 infra, u64 afe)
+static int audio_power_on(u64 infra, u64 top, u64 spm, u64 afe)
 {
-#if !AUDIO_BRINGUP
+    (void)top;
+    (void)spm;
     (void)afe;
+#if !AUDIO_BRINGUP
     shim_logf("AUDIO: writes disabled (AUDIO_BRINGUP=0), clocks/domain untouched");
+    return 0;
 #else
+    /* 1. the infracfg_ao AUDIO bus clocks (always-on block): active-low gates,
+     *    a cleared bit in STA means the gate is open. */
     u32 b1 = rd32(infra + IFRAO1_STA);
     u32 b2 = rd32(infra + IFRAO2_STA);
     wr32(infra + IFRAO1_CLR, 1u << IFRAO_AUDIO_BIT);
@@ -257,16 +325,66 @@ static void audio_power_on(u64 infra, u64 afe)
     shim_logf("AUDIO: infra AUDIO_26M gate STA %x->%x (bit%x %s)",
               (u64)b2, (u64)a2, (u64)IFRAO_AUDIO26M_BIT,
               (a2 & (1u << IFRAO_AUDIO26M_BIT)) ? "gated" : "open");
-#if AUDIO_AFE_READ
-    /* Assumes the AUDIO domain is already up. Open the AFE afe0/afe1 gates; the
-     * bits are active-low (a cleared bit ungates the clock), read-modify-write. */
-    u32 g0 = rd32(afe + AFE_CKG0);
-    u32 g1 = rd32(afe + AFE_CKG1);
-    wr32(afe + AFE_CKG0, g0 & ~((1u << AFE_CKG0_AFE_BIT) | (1u << AFE_CKG0_22M_BIT) |
-                                (1u << AFE_CKG0_24M_BIT) | (1u << AFE_CKG0_DAC_BIT)));
-    wr32(afe + AFE_CKG1, g1 & ~(1u << AFE_CKG1_I2S1_BIT));
+
+    /* 2. the topckgen AUD_INTBUS gate the domain wants (A22/MT6833 offset). */
+    u32 gb = rd32(top + TOPCKG_AUD_INTBUS);
+    wr32(top + TOPCKG_AUD_INTBUS_CLR, 1u << TOPCKG_AUD_INTBUS_BIT);
     udelay(100);
-#endif
+    u32 ga = rd32(top + TOPCKG_AUD_INTBUS);
+    shim_logf("AUDIO: topckgen AUD_INTBUS %x->%x (bit%x %s; A22 offset)",
+              (u64)gb, (u64)ga, (u64)TOPCKG_AUD_INTBUS_BIT,
+              (ga & (1u << TOPCKG_AUD_INTBUS_BIT)) ? "gated" : "open");
+
+    /* 3. the AUDIO power domain -- the measured MT6789 PWR_CON at 0x358, walked
+     *    through the mtk-pm-domains sequence: PWR_ON, wait PWR_ACK (0x16c bit22),
+     *    PWR_ON_2ND, wait PWR_ACK_2ND (0x170 bit22), clear CLK_DIS, clear ISO,
+     *    set RST_B, clear SRAM_PDN, wait the SRAM ack (0x358 bit12 == 0). */
+    u32 ctl0 = rd32(spm + SPM_AUDIO_CTL);
+    u32 ack = 0, ack2 = 0, sram = 0;
+    int on = 1;
+
+    wr32(spm + SPM_AUDIO_CTL, rd32(spm + SPM_AUDIO_CTL) | SPM_PWR_ON_BIT);
+    if (!poll_bits(spm, SPM_PWR_STATUS, 1u << SPM_AUDIO_STA_BIT, 1, &ack)) on = 0;
+    shim_logf("AUDIO: SPM PWR_ON, PWR_STATUS %x (AUDIO bit%x %s)",
+              (u64)ack, (u64)SPM_AUDIO_STA_BIT, on ? "on" : "NO ACK");
+
+    wr32(spm + SPM_AUDIO_CTL, rd32(spm + SPM_AUDIO_CTL) | SPM_PWR_ON_2ND_BIT);
+    if (!poll_bits(spm, SPM_PWR_STATUS2, 1u << SPM_AUDIO_STA_BIT, 1, &ack2)) on = 0;
+    shim_logf("AUDIO: SPM PWR_ON_2ND, PWR_STATUS_2ND %x (AUDIO bit%x %s)",
+              (u64)ack2, (u64)SPM_AUDIO_STA_BIT,
+              (ack2 & (1u << SPM_AUDIO_STA_BIT)) ? "on" : "NO ACK");
+
+    wr32(spm + SPM_AUDIO_CTL, rd32(spm + SPM_AUDIO_CTL) & ~SPM_CLK_DIS_BIT);
+    udelay(1);
+    wr32(spm + SPM_AUDIO_CTL, rd32(spm + SPM_AUDIO_CTL) & ~SPM_ISO_BIT);
+    wr32(spm + SPM_AUDIO_CTL, rd32(spm + SPM_AUDIO_CTL) | SPM_RST_B_BIT);
+    udelay(10);
+    wr32(spm + SPM_AUDIO_CTL, rd32(spm + SPM_AUDIO_CTL) & ~SPM_SRAM_PDN_BIT);
+    if (!poll_bits(spm, SPM_AUDIO_CTL, SPM_SRAM_PDN_ACK, 0, &sram)) on = 0;
+    shim_logf("AUDIO: SPM AUDIO ctl %x -> %x (SRAM ack bit%x %s)",
+              (u64)ctl0, (u64)rd32(spm + SPM_AUDIO_CTL), (u64)12,
+              (sram & SPM_SRAM_PDN_ACK) ? "STUCK" : "clear");
+
+    if (!on) {
+        shim_logf("AUDIO: AUDIO domain did not ack; bus protect and AFE left alone");
+        return 0;
+    }
+
+    /* 4. bus protection (infracfg_ao; A22/MT6833 offset, CITED -- not measured
+     *    on MT6789).  Only written when the status says the bus IS protected. */
+    u32 psta = rd32(infra + INFRA_BUS_PROT_STA);
+    if (psta & (1u << INFRA_BUS_PROT_AUDIO_BIT)) {
+        u32 p2 = 0;
+        wr32(infra + INFRA_BUS_PROT_CLR, 1u << INFRA_BUS_PROT_AUDIO_BIT);
+        int ok = poll_bits(infra, INFRA_BUS_PROT_STA, 1u << INFRA_BUS_PROT_AUDIO_BIT, 0, &p2);
+        shim_logf("AUDIO: infra bus-protect %x->%x (AUDIO bit%x %s; A22 offset)",
+                  (u64)psta, (u64)p2, (u64)INFRA_BUS_PROT_AUDIO_BIT, ok ? "off" : "STILL ON");
+    } else {
+        shim_logf("AUDIO: infra bus-protect status %x (AUDIO bit%x already off)",
+                  (u64)psta, (u64)INFRA_BUS_PROT_AUDIO_BIT);
+    }
+
+    return 1;
 #endif
 }
 
@@ -362,13 +480,15 @@ int audio_bringup(const fdt_u8 *dtb, u32 dtb_size)
     u64 spm = dt_base(&fdt, "mediatek,mt6789-scpsys", SPM_FALLBACK);
     shim_logf("AUDIO: bases infra %x topckgen %x spm %x", infra, top, spm);
 
-    /* open the AUDIO bus clocks (safe: infracfg_ao is always-on) */
-    audio_power_on(infra, afe_base);
+    /* open the AUDIO bus clocks and power the AUDIO domain on; `up` is the
+     * MEASURED done-bit (0x16c / 0x170 bit 22) having acked. */
+    int up = audio_power_on(infra, top, spm, afe_base);
 
-    /* SPM power status: always-on, safe to read; the AUDIO status bit for MT6789
-     * is unknown, so these are logged raw, nothing is decided on them. */
-    shim_logf("AUDIO: SPM PWR_STATUS %x PWR_STATUS_2ND %x (AUDIO domain id 0xb; bit unknown)",
-              (u64)rd32(spm + SPM_PWR_STATUS), (u64)rd32(spm + SPM_PWR_STATUS2));
+    /* SPM power status: always-on, safe to read.  The AUDIO done-bit is the
+     * MEASURED bit 22; after audio_power_on it should read set. */
+    shim_logf("AUDIO: SPM PWR_STATUS %x PWR_STATUS_2ND %x (AUDIO domain id 0xb = bit%x, %s)",
+              (u64)rd32(spm + SPM_PWR_STATUS), (u64)rd32(spm + SPM_PWR_STATUS2),
+              (u64)SPM_AUDIO_STA_BIT, up ? "on" : "off");
 
     /* topckgen AUDIO muxes: which source each currently selects (read only) */
     {
@@ -405,11 +525,15 @@ int audio_bringup(const fdt_u8 *dtb, u32 dtb_size)
         shim_logf("AUDIO: pwrap read test failed (value %x), codec not read", (u64)test);
     }
 
-    /* ---- the AFE's own registers: only when the domain is known up ------ */
+    /* ---- the AFE's own registers: only once the domain really acked ----- */
 #if AUDIO_AFE_READ
-    audio_afe_read(afe_base);
+    if (up) {
+        audio_afe_read(afe_base);
+    } else {
+        shim_logf("AUDIO: AFE registers NOT read (AUDIO domain did not come up)");
+    }
 #else
-    shim_logf("AUDIO: AFE registers NOT read (AUDIO_AFE_READ=0: domain state unknown)");
+    shim_logf("AUDIO: AFE registers NOT read (AUDIO_AFE_READ=0)");
 #endif
 
     {

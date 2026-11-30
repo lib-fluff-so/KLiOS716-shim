@@ -11,8 +11,10 @@ RAMOOPS_LOG ?= 1
 GPU_BRINGUP ?= 0
 AUDIO_BRINGUP ?= 1
 # Reading the AFE registers (0x11210000) needs the AUDIO power domain up; the
-# MT6789 SPM bits are not yet known, so this stays off by default (see AUDIO.md).
-AUDIO_AFE_READ ?= 0
+# MT6789 SPM control word (0x358) and its done-bit (0x16c/0x170 bit 22) are now
+# measured, so audio_power_on() powers the domain and this reads the AFE only
+# after the done-bit acked (see AUDIO.md).
+AUDIO_AFE_READ ?= 1
 PANEL_DEMO ?= 0
 PANEL_HOLD ?= 1
 XNU_PAYLOAD ?= 0
