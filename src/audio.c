@@ -319,10 +319,10 @@ static int audio_power_on(u64 infra, u64 top, u64 spm, u64 afe)
     udelay(100);
     u32 a1 = rd32(infra + IFRAO1_STA);
     u32 a2 = rd32(infra + IFRAO2_STA);
-    shim_logf("AUDIO: infra AUDIO gate STA %x->%x (bit%x %s)",
+    shim_logf("AUDIO: infra AUDIO gate STA %x->%x (bit%d %s)",
               (u64)b1, (u64)a1, (u64)IFRAO_AUDIO_BIT,
               (a1 & (1u << IFRAO_AUDIO_BIT)) ? "gated" : "open");
-    shim_logf("AUDIO: infra AUDIO_26M gate STA %x->%x (bit%x %s)",
+    shim_logf("AUDIO: infra AUDIO_26M gate STA %x->%x (bit%d %s)",
               (u64)b2, (u64)a2, (u64)IFRAO_AUDIO26M_BIT,
               (a2 & (1u << IFRAO_AUDIO26M_BIT)) ? "gated" : "open");
 
@@ -331,7 +331,7 @@ static int audio_power_on(u64 infra, u64 top, u64 spm, u64 afe)
     wr32(top + TOPCKG_AUD_INTBUS_CLR, 1u << TOPCKG_AUD_INTBUS_BIT);
     udelay(100);
     u32 ga = rd32(top + TOPCKG_AUD_INTBUS);
-    shim_logf("AUDIO: topckgen AUD_INTBUS %x->%x (bit%x %s; A22 offset)",
+    shim_logf("AUDIO: topckgen AUD_INTBUS %x->%x (bit%d %s; A22 offset)",
               (u64)gb, (u64)ga, (u64)TOPCKG_AUD_INTBUS_BIT,
               (ga & (1u << TOPCKG_AUD_INTBUS_BIT)) ? "gated" : "open");
 
@@ -345,12 +345,12 @@ static int audio_power_on(u64 infra, u64 top, u64 spm, u64 afe)
 
     wr32(spm + SPM_AUDIO_CTL, rd32(spm + SPM_AUDIO_CTL) | SPM_PWR_ON_BIT);
     if (!poll_bits(spm, SPM_PWR_STATUS, 1u << SPM_AUDIO_STA_BIT, 1, &ack)) on = 0;
-    shim_logf("AUDIO: SPM PWR_ON, PWR_STATUS %x (AUDIO bit%x %s)",
+    shim_logf("AUDIO: SPM PWR_ON, PWR_STATUS %x (AUDIO bit%d %s)",
               (u64)ack, (u64)SPM_AUDIO_STA_BIT, on ? "on" : "NO ACK");
 
     wr32(spm + SPM_AUDIO_CTL, rd32(spm + SPM_AUDIO_CTL) | SPM_PWR_ON_2ND_BIT);
     if (!poll_bits(spm, SPM_PWR_STATUS2, 1u << SPM_AUDIO_STA_BIT, 1, &ack2)) on = 0;
-    shim_logf("AUDIO: SPM PWR_ON_2ND, PWR_STATUS_2ND %x (AUDIO bit%x %s)",
+    shim_logf("AUDIO: SPM PWR_ON_2ND, PWR_STATUS_2ND %x (AUDIO bit%d %s)",
               (u64)ack2, (u64)SPM_AUDIO_STA_BIT,
               (ack2 & (1u << SPM_AUDIO_STA_BIT)) ? "on" : "NO ACK");
 
@@ -361,7 +361,7 @@ static int audio_power_on(u64 infra, u64 top, u64 spm, u64 afe)
     udelay(10);
     wr32(spm + SPM_AUDIO_CTL, rd32(spm + SPM_AUDIO_CTL) & ~SPM_SRAM_PDN_BIT);
     if (!poll_bits(spm, SPM_AUDIO_CTL, SPM_SRAM_PDN_ACK, 0, &sram)) on = 0;
-    shim_logf("AUDIO: SPM AUDIO ctl %x -> %x (SRAM ack bit%x %s)",
+    shim_logf("AUDIO: SPM AUDIO ctl %x -> %x (SRAM ack bit%d %s)",
               (u64)ctl0, (u64)rd32(spm + SPM_AUDIO_CTL), (u64)12,
               (sram & SPM_SRAM_PDN_ACK) ? "STUCK" : "clear");
 
@@ -377,10 +377,10 @@ static int audio_power_on(u64 infra, u64 top, u64 spm, u64 afe)
         u32 p2 = 0;
         wr32(infra + INFRA_BUS_PROT_CLR, 1u << INFRA_BUS_PROT_AUDIO_BIT);
         int ok = poll_bits(infra, INFRA_BUS_PROT_STA, 1u << INFRA_BUS_PROT_AUDIO_BIT, 0, &p2);
-        shim_logf("AUDIO: infra bus-protect %x->%x (AUDIO bit%x %s; A22 offset)",
+        shim_logf("AUDIO: infra bus-protect %x->%x (AUDIO bit%d %s; A22 offset)",
                   (u64)psta, (u64)p2, (u64)INFRA_BUS_PROT_AUDIO_BIT, ok ? "off" : "STILL ON");
     } else {
-        shim_logf("AUDIO: infra bus-protect status %x (AUDIO bit%x already off)",
+        shim_logf("AUDIO: infra bus-protect status %x (AUDIO bit%d already off)",
                   (u64)psta, (u64)INFRA_BUS_PROT_AUDIO_BIT);
     }
 
@@ -486,7 +486,7 @@ int audio_bringup(const fdt_u8 *dtb, u32 dtb_size)
 
     /* SPM power status: always-on, safe to read.  The AUDIO done-bit is the
      * MEASURED bit 22; after audio_power_on it should read set. */
-    shim_logf("AUDIO: SPM PWR_STATUS %x PWR_STATUS_2ND %x (AUDIO domain id 0xb = bit%x, %s)",
+    shim_logf("AUDIO: SPM PWR_STATUS %x PWR_STATUS_2ND %x (AUDIO domain id 0xb = bit%d, %s)",
               (u64)rd32(spm + SPM_PWR_STATUS), (u64)rd32(spm + SPM_PWR_STATUS2),
               (u64)SPM_AUDIO_STA_BIT, up ? "on" : "off");
 
