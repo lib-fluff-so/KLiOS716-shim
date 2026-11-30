@@ -594,6 +594,7 @@ static int get_initrd(const u8 *dtb, u32 dtb_size, u64 *start, u64 *end)
  * Clear it, on the core XNU is about to run on. SRE first: ICC_CTLR_EL1 is only
  * accessible with system-register access on.
  */
+#if XNU_PAYLOAD
 static void shim_fix_eoimode(void)
 {
     u64 sre, ctlr;
@@ -609,6 +610,7 @@ static void shim_fix_eoimode(void)
         shim_logf("ICC_CTLR_EL1=%x (EOImode clear)", ctlr);
     }
 }
+#endif
 
 #if XNU_PAYLOAD
 static int load_xnu(const u8 *dtb, u32 dtb_size, u64 initrd_start,
