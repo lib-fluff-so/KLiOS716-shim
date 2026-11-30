@@ -9,6 +9,7 @@ OBJCOPY = llvm-objcopy
 OUT     ?= out
 RAMOOPS_LOG ?= 1
 GPU_BRINGUP ?= 0
+AUDIO_BRINGUP ?= 1
 PANEL_DEMO ?= 0
 PANEL_HOLD ?= 1
 XNU_PAYLOAD ?= 0
@@ -22,7 +23,8 @@ D22AP_ADT ?= research/ipsw-x/d22ap.adt
 
 CFLAGS += -DRAMOOPS_LOG=$(RAMOOPS_LOG) -DXNU_PAYLOAD=$(XNU_PAYLOAD) \
           -DPSCI_RESET_TIMER=$(PSCI_RESET_TIMER) \
-          -DGPU_BRINGUP=$(GPU_BRINGUP) -DPANEL_DEMO=$(PANEL_DEMO) \
+          -DGPU_BRINGUP=$(GPU_BRINGUP) -DAUDIO_BRINGUP=$(AUDIO_BRINGUP) \
+          -DPANEL_DEMO=$(PANEL_DEMO) \
           -DPANEL_HOLD=$(PANEL_HOLD) -DDT_BUILD=$(DT_BUILD)
 ifdef WDT_DISABLE_AT_HANDOFF
 CFLAGS += -DWDT_DISABLE_AT_HANDOFF=$(WDT_DISABLE_AT_HANDOFF)
@@ -78,6 +80,8 @@ $(OUT)/fdt.o: src/fdt.c src/fdt.h | $(OUT)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(OUT)/gpu.o: src/gpu.c src/gpu.h src/fdt.h src/log.h | $(OUT)
 	$(CC) $(CFLAGS) -c $< -o $@
+$(OUT)/audio.o: src/audio.c src/audio.h src/fdt.h src/log.h | $(OUT)
+	$(CC) $(CFLAGS) -c $< -o $@
 $(OUT)/console.o: src/console.c src/console.h src/font.h | $(OUT)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(OUT)/memmap.o: src/memmap.c src/memmap.h | $(OUT)
@@ -86,7 +90,7 @@ $(OUT)/loader.o: src/loader.c src/loader.h | $(OUT)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(OUT)/xnu_payload.o: src/xnu_payload.c src/xnu_payload.h src/loader.h | $(OUT)
 	$(CC) $(CFLAGS) -c $< -o $@
-$(OUT)/shim.elf: $(OUT)/start.o $(OUT)/vectors.o $(OUT)/handoff.o $(OUT)/main.o $(OUT)/console.o $(OUT)/memmap.o $(OUT)/loader.o $(OUT)/xnu_payload.o $(OUT)/dtbuild.o $(OUT)/fdt.o $(OUT)/gpu.o link.ld
+$(OUT)/shim.elf: $(OUT)/start.o $(OUT)/vectors.o $(OUT)/handoff.o $(OUT)/main.o $(OUT)/console.o $(OUT)/memmap.o $(OUT)/loader.o $(OUT)/xnu_payload.o $(OUT)/dtbuild.o $(OUT)/fdt.o $(OUT)/gpu.o $(OUT)/audio.o link.ld
 	$(LD) --gc-sections -nostdlib -T link.ld -o $@ $(filter %.o,$^)
 $(OUT)/Image: $(OUT)/shim.elf
 	$(OBJCOPY) -O binary $< $@
