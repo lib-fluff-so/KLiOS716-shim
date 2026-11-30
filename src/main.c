@@ -61,8 +61,10 @@ typedef __builtin_va_list va_list;
 /* The display engine's OVL (the scanout reader) has a 32-bit address register, so the buffer
  * the GPU draws into must live below 4 GiB.  XNU's DRAM starts at 5 GiB, so the shim hands the
  * kernel a free low region through /kl7-scanout: above its own GPU arenas (which end at
- * 0x42400000), below the firmware blocks (aee_debug_kinfo at 0x48080000). */
-#define KL7_SCANOUT_SIZE      0x01000000UL
+ * 0x42400000), below the firmware blocks (aee_debug_kinfo at 0x48080000).  The size must hold
+ * TWO 1080x2436 'BGRA' surfaces (the panel scans one while the GPU draws the other, so the
+ * frames do not tear): 2 * 10,604,544 = 21,209,088 bytes, so 24 MiB (>0x01600000) at least. */
+#define KL7_SCANOUT_SIZE      0x02000000UL
 #define KL7_SCANOUT_MIN       0x42400000UL
 #define KL7_SCANOUT_STEP      0x00200000UL
 #define KL7_SCANOUT_LIMIT     0x100000000UL
