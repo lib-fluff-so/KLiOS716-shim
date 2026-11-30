@@ -82,12 +82,39 @@ static void dt_end(struct dt_writer *w)
     if (w->depth > 0) w->depth--;
 }
 
-/* Replay the generated tree: BEGIN node, its properties, its children, END. */
-static void dt_template_emit(struct dt_writer *w)
+/* The display engine's low (below 4 GiB) scanout buffer, as an Apple device-tree node.
+ * The MT6789 OVL address register is 32 bits (the vendor data calls the layer 32-bit and
+ * the silicon ignores ADDR_MSB), while XNU's DRAM starts at 5 GiB: the buffer the GPU
+ * scales into has to be handed to the kernel from here. */
+static void dt_scanout_node(struct dt_writer *w, loader_u64 pa, loader_u64 size)
 {
-    for (unsigned int i = 0; dt_tmpl[i].kind != DT_TMPL_STOP; i++) {
+    /* The property is a pair of little-endian u64 (base, size), the way every reg in
+     * this tree is stored (see kl7-ufs in tests/test_dtbuild.py). */
+    loader_u64 reg[2];
+
+    reg[0] = pa;
+    reg[1] = size;
+    dt_begin(w, "kl7-scanout");
+    dt_prop_str(w, "compatible", "tecnokl7,scanout");
+    dt_prop_str(w, "device_type", "scanout");
+    dt_prop(w, "reg", reg, sizeof(reg));
+    dt_end(w);
+}
+
+/* Replay the generated tree: BEGIN node, its properties, its children, END.  The scanout
+ * node goes inside the root, just before the item that closes it (the last END before STOP). */
+static void dt_template_emit(struct dt_writer *w, loader_u64 scanout_pa, loader_u64 scanout_size)
+{
+    unsigned int stop, i;
+
+    for (stop = 0; dt_tmpl[stop].kind != DT_TMPL_STOP; stop++) {
+    }
+    for (i = 0; dt_tmpl[i].kind != DT_TMPL_STOP; i++) {
         const struct dt_tmpl_item *it = &dt_tmpl[i];
 
+        if (scanout_pa != 0 && i + 1 == stop) {
+            dt_scanout_node(w, scanout_pa, scanout_size);
+        }
         if (it->kind == DT_TMPL_BEGIN) {
             dt_begin(w, dt_tmpl_names + it->name_off);
         } else if (it->kind == DT_TMPL_PROP) {
@@ -119,7 +146,7 @@ loader_u32 dtbuild_build(const struct dt_build_params *p)
         for (unsigned int i = 0; i < 0x00100000u; i++) pram[i] = 0;
     }
 
-    dt_template_emit(&w);
+    dt_template_emit(&w, p->scanout_pa, p->scanout_size);
 
     if (w.overflow || w.depth != 0) return 0;
     return (loader_u32)(w.cur - w.base);

@@ -77,6 +77,12 @@ def check(path):
     assert struct.unpack('<8I', ufs.prop('reg')) == (0x11270000, 0, 0x2300, 0,
                                                      0x10001000, 0, 0x1000, 0)
 
+    # The display engine's OVL reads a 32-bit address, so the buffer the GPU scales into
+    # must live below 4 GiB; the shim hands XNU a free low region here (see main.c).
+    scanout = child(root, 'kl7-scanout')
+    assert scanout.prop('compatible') == b'tecnokl7,scanout\0'
+    assert struct.unpack('<2Q', scanout.prop('reg')) == (0x42400000, 0x01000000)
+
     fbcon = child(root, 'kl7-fbcon')
     assert fbcon.prop('compatible') == b'tecno,kl7-framebuffer\0'
     assert struct.unpack('<2Q', fbcon.prop('reg')) == (0xFDFFF000, 0x1FF8000)

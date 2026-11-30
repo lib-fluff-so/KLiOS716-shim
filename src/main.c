@@ -17,6 +17,7 @@ typedef __builtin_va_list va_list;
 #include "dtbuild.h"
 #include "log.h"
 #include "gpu.h"
+#include "audio.h"
 
 #ifndef RAMOOPS_LOG
 #define RAMOOPS_LOG 1
@@ -57,6 +58,14 @@ typedef __builtin_va_list va_list;
 #define RAMOOPS_SIZE          0x000E0000UL
 #define RAMOOPS_CONSOLE_BASE  0x480EF000UL
 #define RAMOOPS_CONSOLE_SIZE  0x00040000UL
+/* The display engine's OVL (the scanout reader) has a 32-bit address register, so the buffer
+ * the GPU draws into must live below 4 GiB.  XNU's DRAM starts at 5 GiB, so the shim hands the
+ * kernel a free low region through /kl7-scanout: above its own GPU arenas (which end at
+ * 0x42400000), below the firmware blocks (aee_debug_kinfo at 0x48080000). */
+#define KL7_SCANOUT_SIZE      0x01000000UL
+#define KL7_SCANOUT_MIN       0x42400000UL
+#define KL7_SCANOUT_STEP      0x00200000UL
+#define KL7_SCANOUT_LIMIT     0x100000000UL
 #define PERSISTENT_RAM_SIG    0x43474244u
 #define TEST_PAYLOAD_BASE     0x140000000UL
 #define TEST_PAYLOAD_NAME     "ios-kl7-test.bin"
@@ -682,6 +691,18 @@ static int load_xnu(const u8 *dtb, u32 dtb_size, u64 initrd_start,
         for (u32 i = 0; i < sizeof(seed); i++)
             seed[i] = (u8)(ticks >> (i & 7)) ^ (u8)(i * 37);
 
+        /* the low buffer the display engine scans (see KL7_SCANOUT_*): first free 16 MiB */
+        u64 scanout_pa = 0;
+        for (u64 cand = KL7_SCANOUT_MIN; cand + KL7_SCANOUT_SIZE <= KL7_SCANOUT_LIMIT;
+             cand += KL7_SCANOUT_STEP) {
+            if (region_is_free(cand, KL7_SCANOUT_SIZE, (u64)dtb, dtb_size,
+                               initrd_start, initrd_end, shim_base)) {
+                scanout_pa = cand;
+                break;
+            }
+        }
+        shim_logf("scanout: PA=%x size=%x", scanout_pa, (u64)KL7_SCANOUT_SIZE);
+
         dp.dt_pa = adt_pa;
         dp.span = (u32)adt_span;
         dp.phys_base = p.phys_base;
@@ -690,6 +711,8 @@ static int load_xnu(const u8 *dtb, u32 dtb_size, u64 initrd_start,
         dp.ramdisk_size = p.ramdisk_size;
         dp.system_pa = 0;
         dp.system_size = 0;
+        dp.scanout_pa = scanout_pa;
+        dp.scanout_size = scanout_pa != 0 ? KL7_SCANOUT_SIZE : 0;
         dp.timebase = freq;
         dp.seed = seed;
         dp.clear_pram = 1;
@@ -862,6 +885,13 @@ void shim_main(u64 dtb_address, u64 x1, u64 x2, u64 x3, u64 shim_base)
 #if GPU_BRINGUP
     rc = gpu_bringup(dtb, dtb_size);
     if (rc) fail("GPU bring-up failed", rc);
+#endif
+
+#if AUDIO_BRINGUP
+    /* Proof of life for the audio hardware (PMIC/codec/pwrap, read only).
+     * Never fatal: a failed read costs log lines, not the boot. */
+    rc = audio_bringup(dtb, dtb_size);
+    if (rc) shim_logf("AUDIO: bring-up returned %d (non-fatal)", (u64)(-rc));
 #endif
 
     u64 initrd_start = 0, initrd_end = 0;

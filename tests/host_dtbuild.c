@@ -25,6 +25,8 @@ int main(int argc, char **argv)
     p.mem_size = 0xffeff000ULL;
     p.ramdisk_pa = 0x147000000ULL;
     p.ramdisk_size = 0x2000ULL;
+    p.scanout_pa = 0x42400000ULL;   /* below 4 GiB: the display engine can only reach that far */
+    p.scanout_size = 0x1000000ULL;
     p.timebase = 13000000ULL;
     p.seed = seed;
     p.clear_pram = 0;               /* 0x23feff000 is not mapped on the host */

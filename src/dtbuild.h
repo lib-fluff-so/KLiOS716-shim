@@ -18,6 +18,8 @@ struct dt_build_params {
     loader_u64 ramdisk_size;
     loader_u64 system_pa;           /* separate system image, 0 if none */
     loader_u64 system_size;
+    loader_u64 scanout_pa;          /* low (< 4 GiB) display-engine buffer, 0 if none: /kl7-scanout */
+    loader_u64 scanout_size;
     loader_u64 timebase;            /* CNTFRQ_EL0, Hz */
     const loader_u8 *seed;          /* 64 bytes */
     int clear_pram;                 /* zero the panic region before boot */
