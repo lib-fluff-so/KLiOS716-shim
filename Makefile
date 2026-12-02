@@ -31,7 +31,7 @@ XNU_PAYLOAD ?= 0
 PSCI_RESET_TIMER ?= 0
 XNU_KERNEL ?=
 XNU_RAMDISK ?=
-XNU_CMDLINE ?= debug=0xc serial=3 cpus=1 keepsyms=1
+XNU_CMDLINE ?= debug=0xc serial=3 keepsyms=1 kl7ufs=1 launchd_unsecure_cache=1 ufsrw=1 kl7log=1 kl7logsecs=2 ustacks=PosterBoard ustacks_at=40 ustacks_ms=20000 ustacks_count=20 ustacks_tname=*
 XNU_DRAM ?= 0x140000000,0xffeff000
 DT_BUILD ?= 1
 D22AP_ADT ?= research/ipsw-x/d22ap.adt
@@ -70,13 +70,13 @@ $(OUT)/xnu_payload.bin: | $(OUT)
 	@exit 2
 else ifeq ($(DT_BUILD),1)
 # The device tree is built by the shim at boot; the payload carries no ADT.
-$(OUT)/xnu_payload.bin: $(XNU_KERNEL) tools/mkpayload_xnu.py | $(OUT)
+$(OUT)/xnu_payload.bin: $(XNU_KERNEL) tools/mkpayload_xnu.py Makefile | $(OUT)
 	python3 tools/mkpayload_xnu.py "$(XNU_KERNEL)" --dram "$(XNU_DRAM)" $@ --cmdline "$(XNU_CMDLINE)" $(if $(strip $(XNU_RAMDISK)),--ramdisk "$(XNU_RAMDISK)")
 else
 $(OUT)/kl7.adt: tools/mkadt_kl7.py tools/adt.py fdt.dtb | $(OUT)
 	python3 tools/mkadt_kl7.py $@ --dtb fdt.dtb --product-adt "$(D22AP_ADT)"
 
-$(OUT)/xnu_payload.bin: $(XNU_KERNEL) $(OUT)/kl7.adt tools/mkpayload_xnu.py tools/adt.py | $(OUT)
+$(OUT)/xnu_payload.bin: $(XNU_KERNEL) $(OUT)/kl7.adt tools/mkpayload_xnu.py tools/adt.py Makefile | $(OUT)
 	python3 tools/mkpayload_xnu.py "$(XNU_KERNEL)" --adt $(OUT)/kl7.adt $@ --cmdline "$(XNU_CMDLINE)" $(if $(strip $(XNU_RAMDISK)),--ramdisk "$(XNU_RAMDISK)")
 endif
 else
@@ -94,7 +94,7 @@ endif
 all: $(OUT)/shim_b.img $(OUT)/shim_raw_b.img
 
 $(OUT)/start.o $(OUT)/vectors.o $(OUT)/handoff.o $(OUT)/main.o \
-$(OUT)/dtbuild.o $(OUT)/fdt.o $(OUT)/gpu.o $(OUT)/audio.o $(OUT)/console.o \
+$(OUT)/dtbuild.o $(OUT)/fdt.o $(OUT)/gpu.o $(OUT)/console.o \
 $(OUT)/memmap.o $(OUT)/loader.o $(OUT)/xnu_payload.o: $(OUT)/.cflags
 
 $(OUT)/start.o: src/start.S | $(OUT)
@@ -121,7 +121,7 @@ $(OUT)/loader.o: src/loader.c src/loader.h | $(OUT)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(OUT)/xnu_payload.o: src/xnu_payload.c src/xnu_payload.h src/loader.h | $(OUT)
 	$(CC) $(CFLAGS) -c $< -o $@
-$(OUT)/shim.elf: $(OUT)/start.o $(OUT)/vectors.o $(OUT)/handoff.o $(OUT)/main.o $(OUT)/console.o $(OUT)/memmap.o $(OUT)/loader.o $(OUT)/xnu_payload.o $(OUT)/dtbuild.o $(OUT)/fdt.o $(OUT)/gpu.o $(OUT)/audio.o link.ld
+$(OUT)/shim.elf: $(OUT)/start.o $(OUT)/vectors.o $(OUT)/handoff.o $(OUT)/main.o $(OUT)/console.o $(OUT)/memmap.o $(OUT)/loader.o $(OUT)/xnu_payload.o $(OUT)/dtbuild.o $(OUT)/fdt.o $(OUT)/gpu.o link.ld
 	$(LD) --gc-sections -nostdlib -T link.ld -o $@ $(filter %.o,$^)
 $(OUT)/Image: $(OUT)/shim.elf
 	$(OBJCOPY) -O binary $< $@

@@ -34,6 +34,14 @@ static void clear_pixels(u64 offset, u64 bytes, u32 color)
     for (u64 i = 0; i < bytes / 8u; i++) p[i] = pair;
 }
 
+/* Bring-up marker: a 16-pixel line across the panel at row `step` (the kernel draws the
+ * same bars at 8 + step * 24, so the shim's handoff bar and the kernel's are comparable). */
+void console_bar(u32 step, u32 color)
+{
+    clear_pixels(VISIBLE_OFFSET + (u64)(8u + step * 24u) * FB_STRIDE,
+                 (u64)16u * FB_STRIDE, color);
+}
+
 static void draw_char(u32 x, u32 y, char ch)
 {
     if ((u8)ch < 32u || (u8)ch > 126u) ch = '?';

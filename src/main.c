@@ -749,6 +749,8 @@ static int load_xnu(const u8 *dtb, u32 dtb_size, u64 initrd_start,
     struct boot_video {
         u64 v_baseAddr, v_display, v_rowBytes, v_width, v_height, v_depth;
     };
+    /* xnu-12377's pexpert/arm64/boot.h: 1024, not the 608 the 16.5 kernel took. The
+     * payload container keeps its 608-byte field; the rest of the kernel's is zero. */
     struct xnu_boot_args {
         u16 Revision, Version;
         u64 virtBase, physBase, memSize, topOfKernelData;
@@ -756,12 +758,12 @@ static int load_xnu(const u8 *dtb, u32 dtb_size, u64 initrd_start,
         u32 machineType;
         u64 deviceTreeP;
         u32 deviceTreeLength;
-        char CommandLine[XNU_BOOT_LINE_LENGTH];
+        char CommandLine[1024];
         u64 bootFlags, memSizeActual;
     };
     _Static_assert(__builtin_offsetof(struct xnu_boot_args, Video) == 40, "boot_args Video offset");
     _Static_assert(__builtin_offsetof(struct xnu_boot_args, CommandLine) == 108, "boot_args command line offset");
-    _Static_assert(sizeof(struct xnu_boot_args) == 736, "boot_args rev2 size");
+    _Static_assert(sizeof(struct xnu_boot_args) == 1152, "boot_args rev2 size (1024-byte command line)");
 
     volatile struct xnu_boot_args *ba = (volatile struct xnu_boot_args *)boot_args_pa;
     ba->Revision = 2;
@@ -771,7 +773,7 @@ static int load_xnu(const u8 *dtb, u32 dtb_size, u64 initrd_start,
     ba->memSize = p.mem_size;
     ba->topOfKernelData = boot_args_pa + XNU_PAGE_SIZE;
     ba->Video.v_baseAddr = XNU_FB_BASE;
-    ba->Video.v_display = 1;
+    ba->Video.v_display = 1;   /* graphics boot; the fbcon serial driver draws the text */
     ba->Video.v_rowBytes = XNU_FB_STRIDE;
     ba->Video.v_width = XNU_FB_WIDTH;
     ba->Video.v_height = XNU_FB_HEIGHT;
@@ -805,6 +807,7 @@ static int load_xnu(const u8 *dtb, u32 dtb_size, u64 initrd_start,
     shim_logf("HANDOFF: MMU off, caches off, secondaries untouched");
 #endif
     shim_fix_eoimode();     /* the one timer interrupt per boot bug, see above */
+    console_bar(7, 0xFFFFFFFF);   /* white: the shim reached the handoff */
     transfer_to_payload(entry_pa, boot_args_pa);
 }
 #endif
