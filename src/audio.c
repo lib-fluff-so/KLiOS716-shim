@@ -49,6 +49,7 @@
 #include "audio.h"
 #include "log.h"
 
+typedef unsigned char u8;
 typedef unsigned int u32;
 typedef unsigned long u64;
 
@@ -823,6 +824,246 @@ static void audio_codec_on(void)
 }
 #endif
 
+/*
+ * ============================================================================
+ * Step 5: the AW87xxx speaker amplifiers on i2c bus 8.
+ *
+ * The codec's LINEOUT alone is not audible: the speakers hang off two AWINIC
+ * amplifiers at 0x58 and 0x59 on /soc/i2c@11eb2000.  Android leaves them in the
+ * "Off" profile (SYSCTRL 0x01 = 0x06, bit 0 clear); the "Music" profile we read
+ * back from the live chips (ring-audiotest/amp/music-0058.txt) sets bit 0 and
+ * nine more registers.  The register list is the profile the driver wrote on
+ * the phone; the write order is the driver's: soft reset 0x00 = 0xaa first,
+ * then the profile registers, SYSCTRL last (it is the enable).
+ *
+ * The bus is the MTK i2c controller (mt6983 = i2c-mt65xx "regs v2"), 400 kHz,
+ * open drain.  Its clock gate is bit 2 of imp_iic_wrap_en (0x11eb4000,
+ * setclr: +0xe08 sets, +0xe00 reads), and the pins (GPIO146/147) are already
+ * muxed to SCL8/SDA8 by LK -- Android's own pinctrl shows them UNCLAIMED, i.e.
+ * it never touches them either.  The controller keeps its timing registers
+ * across a warm reset, so they are read first and only computed from scratch
+ * (26 MHz / 400 kHz) if the live ones are empty, which is what a cold boot
+ * with no LK configuration would look like.
+ * ============================================================================
+ */
+#define I2C8_BASE          0x11eb2000UL
+#define I2C8_GATE_BASE     0x11eb4000UL  /* imp_iic_wrap_en */
+#define I2C8_GATE_SET      0x0e08u
+#define I2C8_GATE_STA      0x0e00u
+#define I2C8_GATE_BIT      2u            /* CLK_IMP_IIC_WRAP_EN_I2C8 */
+
+/* mt_i2c_regs_v2 (i2c-mt65xx.c, mt6983_compat: slave_addr_ver 1). */
+#define I2C_DATA           0x00u
+#define I2C_SLAVE_ADDR     0x04u
+#define I2C_INTR_MASK      0x08u
+#define I2C_INTR_STAT      0x0cu
+#define I2C_CONTROL        0x10u
+#define I2C_XFER_LEN       0x14u
+#define I2C_TRANSAC_LEN    0x18u
+#define I2C_DELAY_LEN      0x1cu
+#define I2C_TIMING         0x20u
+#define I2C_START          0x24u
+#define I2C_EXT_CONF       0x28u
+#define I2C_LTIMING        0x2cu
+#define I2C_IO_CONFIG      0x34u
+#define I2C_FIFO_CLR       0x38u
+#define I2C_SDA_TIMING     0x3cu
+#define I2C_XFER_LEN_AUX   0x44u
+#define I2C_CLOCK_DIV      0x48u
+#define I2C_SOFTRESET      0x50u
+#define I2C_SLAVE_ADDR1    0x94u
+
+#define I2C_STAT_COMP      (1u << 0)
+#define I2C_STAT_ACKERR    (1u << 1)
+#define I2C_STAT_HS_NACK   (1u << 2)
+#define I2C_STAT_ARB_LOST  (1u << 3)
+#define I2C_STAT_ALL       0x1fu
+#define I2C_CTRL_RS        (1u << 1)
+#define I2C_CTRL_CLK_EXT   (1u << 3)
+#define I2C_CTRL_DIR_CHG   (1u << 4)
+#define I2C_CTRL_ACKERR    (1u << 5)
+#define I2C_START_GO       (1u << 0)
+#define I2C_START_RS_TRIG  (1u << 14)
+
+static inline void wr8(u64 addr, u8 value)
+{
+    *(volatile u8 *)addr = value;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static inline u8 rd8(u64 addr)
+{
+    u8 value = *(volatile u8 *)addr;
+    __asm__ volatile("dsb sy" ::: "memory");
+    return value;
+}
+
+/* The timing registers Android runs i2c8 with; kept for the transaction. */
+static int i2c8_ready;
+
+static int i2c8_wait(u32 *stat)
+{
+    for (u32 i = 0; i < 1000u; i++) {
+        u32 s = rd32(I2C8_BASE + I2C_INTR_STAT);
+        if (s & (I2C_STAT_COMP | I2C_STAT_ACKERR | I2C_STAT_HS_NACK |
+                 I2C_STAT_ARB_LOST)) {
+            *stat = s;
+            return 0;
+        }
+        udelay(50);
+    }
+    return -1;
+}
+
+static void i2c8_init(void)
+{
+    u64 b = I2C8_BASE;
+    u32 sta = rd32(I2C8_GATE_BASE + I2C8_GATE_STA);
+    u32 t, lt, ex, cd, sd;
+
+    shim_logf("AUDIO: i2c8 gate sta %x (bit%d %s)", (u64)sta, (u64)I2C8_GATE_BIT,
+              (sta & (1u << I2C8_GATE_BIT)) ? "on" : "off");
+    if (!(sta & (1u << I2C8_GATE_BIT))) {
+        wr32(I2C8_GATE_BASE + I2C8_GATE_SET, 1u << I2C8_GATE_BIT);
+        udelay(200);
+        shim_logf("AUDIO: i2c8 gate after set %x",
+                  (u64)rd32(I2C8_GATE_BASE + I2C8_GATE_STA));
+    }
+
+    /* What the controller holds right now (Android's, on a warm reset). */
+    t  = rd32(b + I2C_TIMING);
+    lt = rd32(b + I2C_LTIMING);
+    ex = rd32(b + I2C_EXT_CONF);
+    cd = rd32(b + I2C_CLOCK_DIV);
+    sd = rd32(b + I2C_SDA_TIMING);
+    shim_logf("AUDIO: i2c8 live timing %x ltiming %x ext %x clkdiv %x sda %x",
+              (u64)t, (u64)lt, (u64)ex, (u64)cd, (u64)sd);
+
+    wr32(b + I2C_SOFTRESET, 1u);
+    udelay(20);
+    wr32(b + I2C_SOFTRESET, 0u);
+
+    if (!t || !ex) {
+        /* 26 MHz source / 400 kHz, from mtk_i2c_calculate_speed():
+         * opt_div 33 -> sample_cnt 0, step_cnt 32; high 25, low 39,
+         * su_sta 20, sda (1<<12)|9.  Only used when nothing is configured. */
+        t = 0x0019u; lt = 0x0027u; ex = 0x1401u; cd = 0x0000u; sd = 0x1009u;
+        shim_logf("AUDIO: i2c8 had no timing, programmed 26 MHz/400 kHz");
+    }
+    wr32(b + I2C_TIMING, t);
+    wr32(b + I2C_LTIMING, lt);
+    wr32(b + I2C_EXT_CONF, ex);
+    wr32(b + I2C_CLOCK_DIV, cd);
+    wr32(b + I2C_SDA_TIMING, sd);
+    wr32(b + I2C_IO_CONFIG, 3u);          /* open drain */
+    wr32(b + I2C_DELAY_LEN, 2u);
+    wr32(b + I2C_INTR_MASK, I2C_STAT_ALL);
+    wr32(b + I2C_CONTROL, I2C_CTRL_ACKERR | I2C_CTRL_CLK_EXT);
+    i2c8_ready = 1;
+}
+
+/* One write transaction: [reg, value...] to a chip address. */
+static int i2c8_write(u8 addr, const u8 *buf, u32 len)
+{
+    u64 b = I2C8_BASE;
+    u32 stat = 0;
+
+    if (!i2c8_ready) return -3;
+    wr32(b + I2C_CONTROL, I2C_CTRL_ACKERR | I2C_CTRL_CLK_EXT);
+    wr32(b + I2C_SLAVE_ADDR1, (u32)addr << 1);
+    wr32(b + I2C_INTR_STAT, I2C_STAT_ALL);
+    wr32(b + I2C_INTR_MASK, I2C_STAT_ALL);
+    wr32(b + I2C_FIFO_CLR, 1u);
+    wr32(b + I2C_XFER_LEN, len);
+    wr32(b + I2C_TRANSAC_LEN, 1u);
+    for (u32 i = 0; i < len; i++) wr8(b + I2C_DATA, buf[i]);
+    wr32(b + I2C_START, I2C_START_GO | I2C_START_RS_TRIG);
+    if (i2c8_wait(&stat)) return -1;
+    if (stat & (I2C_STAT_ACKERR | I2C_STAT_HS_NACK | I2C_STAT_ARB_LOST)) return -2;
+    return 0;
+}
+
+/* One register read: write the register number, repeated start, read N bytes. */
+static int i2c8_read(u8 addr, u8 reg, u8 *out, u32 len)
+{
+    u64 b = I2C8_BASE;
+    u32 stat = 0;
+
+    if (!i2c8_ready) return -3;
+    wr32(b + I2C_CONTROL, I2C_CTRL_ACKERR | I2C_CTRL_CLK_EXT |
+                           I2C_CTRL_DIR_CHG | I2C_CTRL_RS);
+    wr32(b + I2C_SLAVE_ADDR1, (u32)addr << 1);
+    wr32(b + I2C_INTR_STAT, I2C_STAT_ALL);
+    wr32(b + I2C_INTR_MASK, I2C_STAT_ALL);
+    wr32(b + I2C_FIFO_CLR, 1u);
+    wr32(b + I2C_XFER_LEN, 1u);
+    wr32(b + I2C_XFER_LEN_AUX, len);
+    wr32(b + I2C_TRANSAC_LEN, 2u);
+    wr8(b + I2C_DATA, reg);
+    wr32(b + I2C_START, I2C_START_GO);
+    if (i2c8_wait(&stat)) return -1;
+    if (stat & (I2C_STAT_ACKERR | I2C_STAT_HS_NACK | I2C_STAT_ARB_LOST)) return -2;
+    for (u32 i = 0; i < len; i++) out[i] = rd8(b + I2C_DATA);
+    return 0;
+}
+
+/* The "Music" profile as read back from both live chips: reg, value.  SYSCTRL
+ * (0x01) goes last because its bit 0 is the amplifier enable. */
+static const u8 amp_music[][2] = {
+    { 0x02, 0x1c },   /* MDCRTL   */
+    { 0x03, 0x07 },   /* CPOVP    */
+    { 0x04, 0x05 },   /* CPP      */
+    { 0x05, 0x0c },   /* PAG      */
+    { 0x06, 0x0c },   /* AGC3PO   */
+    { 0x07, 0x56 },   /* AGC3PA   */
+    { 0x08, 0x09 },   /* AGC2PO   */
+    { 0x09, 0x00 },   /* AGC2PA   */
+    { 0x0a, 0x43 },   /* AGC1PA   */
+    { 0x01, 0x07 },   /* SYSCTRL: enable */
+};
+
+static void amp_on_one(u8 addr)
+{
+    u8 buf[2];
+    u8 rb = 0;
+    int rc;
+
+    buf[0] = 0x00; buf[1] = 0xaa;       /* pid_59_3x9 soft reset */
+    rc = i2c8_write(addr, buf, 2);
+    shim_logf("AUDIO: amp %x soft reset -> %d", (u64)addr, (u64)rc);
+    if (rc) return;
+    udelay(2000);
+
+    for (u32 i = 0; i < sizeof(amp_music) / sizeof(amp_music[0]); i++) {
+        buf[0] = amp_music[i][0];
+        buf[1] = amp_music[i][1];
+        rc = i2c8_write(addr, buf, 2);
+        if (rc) {
+            shim_logf("AUDIO: amp %x write %x = %x FAILED (%d)", (u64)addr,
+                      (u64)buf[0], (u64)buf[1], (u64)(-rc));
+            return;
+        }
+    }
+    udelay(10000);
+
+    /* Readback is the proof the chip is on the bus and took the profile. */
+    if (i2c8_read(addr, 0x01, &rb, 1) == 0) {
+        shim_logf("AUDIO: amp %x SYSCTRL reads %x (want 7)", (u64)addr, (u64)rb);
+    } else {
+        shim_logf("AUDIO: amp %x SYSCTRL readback FAILED", (u64)addr);
+    }
+    if (i2c8_read(addr, 0x59, &rb, 1) == 0) {
+        shim_logf("AUDIO: amp %x SYSST reads %x", (u64)addr, (u64)rb);
+    }
+}
+
+static void audio_amp_on(void)
+{
+    i2c8_init();
+    amp_on_one(AMP_I2C_ADDR_0);
+    amp_on_one(AMP_I2C_ADDR_1);
+}
+
 int audio_bringup(const fdt_u8 *dtb, u32 dtb_size)
 {
     struct fdt_view fdt;
@@ -961,6 +1202,13 @@ int audio_bringup(const fdt_u8 *dtb, u32 dtb_size)
     }
 #else
     shim_logf("AUDIO: codec power-up disabled (AUDIO_CODEC=0)");
+#endif
+
+    /* ---- Step 5: the speaker amplifiers on i2c8 -------------------------- */
+#if AUDIO_AMP
+    audio_amp_on();
+#else
+    shim_logf("AUDIO: amplifier power-up disabled (AUDIO_AMP=0)");
 #endif
 
     /* ---- the AFE's own registers: only once the domain really acked ----- */
