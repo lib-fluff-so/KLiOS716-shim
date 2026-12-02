@@ -54,19 +54,20 @@ typedef __builtin_va_list va_list;
 #define XNU_FB_HEIGHT         FB_HEIGHT
 #define XNU_EXPECTED_PHYS_BASE 0x140000000UL
 #define XNU_EXPECTED_MEM_SIZE  0xFFEFF000UL
-/* Where the shim's own log lives.  It must be a DRAM area the Android kernel
- * does NOT write during boot, or the log is gone by the time adb is up.
- * Android's ramoops layout (cmdline: ramoops.mem_address=0x48090000,
- * mem_size=0xe0000, console_size=0x40000, pmsg_size=0x40000):
+/* Where the shim's own log lives.  Android's ramoops layout (cmdline:
+ * ramoops.mem_address=0x48090000, mem_size=0xe0000, console_size=0x40000,
+ * pmsg_size=0x40000):
  *   0x48090000 + 94*4K   = 0x480ee000  dmesg records (written only on an oops)
- *   0x480ee000 + 0x40000 = 0x4812e000  console ring  (written every boot)
+ *   0x480ee000 + 0x40000 = 0x4812e000  console ring  (written only on a panic)
  *   0x4812f000 + 0x1000  = 0x48130000  ftrace
  *   0x48130000 + 0x40000 = 0x48170000  pmsg (only user space writes it)
- * The shim used to log at 0x480ef000, i.e. INSIDE Android's console ring, so
- * every Android boot overwrote the shim's lines: that is why no AUDIO line was
- * ever readable from pstore.  The pmsg zone is never written by Android, and a
- * valid persistent_ram header there is exported as
- * /sys/fs/pstore/pmsg-ramoops-0, so the shim's log survives the whole cycle. */
+ * The shim used to log at 0x480ef000, inside the console ring.  Android does
+ * NOT write that ring on a normal boot (only its panic dumper does), so a warm
+ * reset keeps our lines below Android's panic -- that is why the log used to
+ * survive for days.  A cold reset (watchdog!) loses DRAM entirely and then
+ * only Android's own panic is there, with nothing of ours under it.
+ * The pmsg zone is written by nobody but us, so it reads back as pure shim
+ * log: /sys/fs/pstore/pmsg-ramoops-0. */
 #define RAMOOPS_BASE          0x48090000UL
 #define RAMOOPS_SIZE          0x000E0000UL
 #define RAMOOPS_LOG_BASE      0x48130000UL
