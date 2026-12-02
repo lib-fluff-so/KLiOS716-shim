@@ -848,7 +848,7 @@ static void audio_codec_on(void)
  */
 #define I2C8_BASE          0x11eb2000UL
 #define I2C8_GATE_BASE     0x11eb4000UL  /* imp_iic_wrap_en */
-#define I2C8_GATE_SET      0x0e08u
+#define I2C8_GATE_CLR      0x0e04u
 #define I2C8_GATE_STA      0x0e00u
 #define I2C8_GATE_BIT      2u            /* CLK_IMP_IIC_WRAP_EN_I2C8 */
 
@@ -915,20 +915,39 @@ static int i2c8_wait(u32 *stat)
     return -1;
 }
 
-static void i2c8_init(void)
+/* The vendor clock gates are mtk_clk_gate_ops_setclr of the MTK Android tree,
+ * which is the OPPOSITE of mainline: a gate is ENABLED when its status bit is
+ * CLEARED, enabling means writing the CLR register and disabling means writing
+ * the SET register (clk-gate.c: mtk_cg_enable -> mtk_cg_clr_bit,
+ * mtk_cg_bit_is_cleared).  Writing SET "to turn it on" closes the gate and the
+ * controller then reads back all zeroes -- measured on 2026-12-02, first try. */
+static void gate_open(u64 base, u32 sta_ofs, u32 clr_ofs, u32 bit, const char *what)
+{
+    u32 sta = rd32(base + sta_ofs);
+    shim_logf("AUDIO: %s sta %x (bit%x %s)", what, (u64)sta, (u64)bit,
+              (sta & (1u << bit)) ? "closed" : "open");
+    if (sta & (1u << bit)) {
+        wr32(base + clr_ofs, 1u << bit);
+        udelay(100);
+        shim_logf("AUDIO: %s opened, sta now %x", what,
+                  (u64)rd32(base + sta_ofs));
+    }
+}
+
+static void i2c8_init(u64 infra)
 {
     u64 b = I2C8_BASE;
-    u32 sta = rd32(I2C8_GATE_BASE + I2C8_GATE_STA);
     u32 t, lt, ex, cd, sd;
 
-    shim_logf("AUDIO: i2c8 gate sta %x (bit%d %s)", (u64)sta, (u64)I2C8_GATE_BIT,
-              (sta & (1u << I2C8_GATE_BIT)) ? "on" : "off");
-    if (!(sta & (1u << I2C8_GATE_BIT))) {
-        wr32(I2C8_GATE_BASE + I2C8_GATE_SET, 1u << I2C8_GATE_BIT);
-        udelay(200);
-        shim_logf("AUDIO: i2c8 gate after set %x",
-                  (u64)rd32(I2C8_GATE_BASE + I2C8_GATE_STA));
-    }
+    /* The i2c8 module clock: imp_iic_wrap_en bit 2 (its own gate), whose parent
+     * is ifrao_i2c_pseudo (infracfg_ao IFRAO0 bit 11, parent i2c_ck = topckgen
+     * i2c_sel), plus the controller's "dma" clock ifrao_ap_dma (IFRAO5 bit 31).
+     * Sources: clk-mt6789-impen.c, clk-mt6789-bus.c, the phone's i2c8 node
+     * (clocks = <&imp_iic_wrap_en 2>, <&infracfg_ao 61>). */
+    gate_open(infra, 0x90u, 0x84u, 11u, "i2c8 ifrao_i2c_pseudo");
+    gate_open(infra, 0xd8u, 0xd4u, 31u, "i2c8 ifrao_ap_dma");
+    gate_open(I2C8_GATE_BASE, I2C8_GATE_STA, I2C8_GATE_CLR, I2C8_GATE_BIT,
+              "i2c8 imp gate");
 
     /* What the controller holds right now (Android's, on a warm reset). */
     t  = rd32(b + I2C_TIMING);
@@ -1057,9 +1076,9 @@ static void amp_on_one(u8 addr)
     }
 }
 
-static void audio_amp_on(void)
+static void audio_amp_on(u64 infra)
 {
-    i2c8_init();
+    i2c8_init(infra);
     amp_on_one(AMP_I2C_ADDR_0);
     amp_on_one(AMP_I2C_ADDR_1);
 }
@@ -1206,7 +1225,7 @@ int audio_bringup(const fdt_u8 *dtb, u32 dtb_size)
 
     /* ---- Step 5: the speaker amplifiers on i2c8 -------------------------- */
 #if AUDIO_AMP
-    audio_amp_on();
+    audio_amp_on(infra);
 #else
     shim_logf("AUDIO: amplifier power-up disabled (AUDIO_AMP=0)");
 #endif
