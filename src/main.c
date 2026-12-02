@@ -54,10 +54,23 @@ typedef __builtin_va_list va_list;
 #define XNU_FB_HEIGHT         FB_HEIGHT
 #define XNU_EXPECTED_PHYS_BASE 0x140000000UL
 #define XNU_EXPECTED_MEM_SIZE  0xFFEFF000UL
+/* Where the shim's own log lives.  It must be a DRAM area the Android kernel
+ * does NOT write during boot, or the log is gone by the time adb is up.
+ * Android's ramoops layout (cmdline: ramoops.mem_address=0x48090000,
+ * mem_size=0xe0000, console_size=0x40000, pmsg_size=0x40000):
+ *   0x48090000 + 94*4K   = 0x480ee000  dmesg records (written only on an oops)
+ *   0x480ee000 + 0x40000 = 0x4812e000  console ring  (written every boot)
+ *   0x4812f000 + 0x1000  = 0x48130000  ftrace
+ *   0x48130000 + 0x40000 = 0x48170000  pmsg (only user space writes it)
+ * The shim used to log at 0x480ef000, i.e. INSIDE Android's console ring, so
+ * every Android boot overwrote the shim's lines: that is why no AUDIO line was
+ * ever readable from pstore.  The pmsg zone is never written by Android, and a
+ * valid persistent_ram header there is exported as
+ * /sys/fs/pstore/pmsg-ramoops-0, so the shim's log survives the whole cycle. */
 #define RAMOOPS_BASE          0x48090000UL
 #define RAMOOPS_SIZE          0x000E0000UL
-#define RAMOOPS_CONSOLE_BASE  0x480EF000UL
-#define RAMOOPS_CONSOLE_SIZE  0x00040000UL
+#define RAMOOPS_LOG_BASE      0x48130000UL
+#define RAMOOPS_LOG_SIZE      0x00040000UL
 /* The display engine's OVL (the scanout reader) has a 32-bit address register, so the buffer
  * the GPU draws into must live below 4 GiB.  XNU's DRAM starts at 5 GiB, so the shim hands the
  * kernel a free low region through /kl7-scanout: above its own GPU arenas (which end at
@@ -132,7 +145,7 @@ struct persistent_ram_buffer {
 };
 _Static_assert(sizeof(struct persistent_ram_buffer) == 12,
                "persistent_ram_buffer ABI changed");
-#define RAMOOPS_CAPACITY (RAMOOPS_CONSOLE_SIZE - sizeof(struct persistent_ram_buffer))
+#define RAMOOPS_CAPACITY (RAMOOPS_LOG_SIZE - sizeof(struct persistent_ram_buffer))
 static u32 ramoops_pos;
 static u32 ramoops_size;
 static volatile u32 ramoops_ready;
@@ -146,7 +159,7 @@ static void ramoops_write(const char *s, u32 n)
 {
     if (!ramoops_ready || !s || !n) return;
     volatile struct persistent_ram_buffer *b =
-        (volatile struct persistent_ram_buffer *)RAMOOPS_CONSOLE_BASE;
+        (volatile struct persistent_ram_buffer *)RAMOOPS_LOG_BASE;
     u32 pos = ramoops_pos;
     u32 used = ramoops_size;
     for (u32 i = 0; i < n; i++) {
@@ -166,7 +179,7 @@ static void ramoops_write(const char *s, u32 n)
 static void ramoops_init(void)
 {
     volatile struct persistent_ram_buffer *b =
-        (volatile struct persistent_ram_buffer *)RAMOOPS_CONSOLE_BASE;
+        (volatile struct persistent_ram_buffer *)RAMOOPS_LOG_BASE;
 
     /* Warm B-slot retries must not erase the previous attempt's log. The
      * persistent_ram header stores the next write position in start and the
@@ -325,7 +338,6 @@ static void psci_start_reset_timer(void)
 }
 #endif /* XNU_PAYLOAD && PSCI_RESET_TIMER */
 
-#if WDT_DISABLE_AT_HANDOFF
 static __attribute__((unused)) void wdt_disable(void)
 {
     volatile u32 *w = (volatile u32 *)WDT_BASE;
@@ -334,7 +346,6 @@ static __attribute__((unused)) void wdt_disable(void)
     __asm__ volatile("dsb sy" ::: "memory");
     wdt_report("disabled");
 }
-#endif
 
 #if AUTO_REBOOT_TEST
 /* The supplied KL7 DTB declares /psci method = "smc". PSCI SYSTEM_RESET is
@@ -875,6 +886,13 @@ void shim_main(u64 dtb_address, u64 x1, u64 x2, u64 x3, u64 shim_base)
     shim_logf("ios-kl7 shim v0.10.0");
     shim_logf("console: framebuffer + ramoops");
     wdt_report("entry");
+#if AUTO_REBOOT_TEST
+    /* The shim-only test build must not be reset by LK's watchdog: a watchdog
+     * reset loses DRAM (and with it the ramoops log), while the PSCI
+     * SYSTEM_RESET that ends every test attempt keeps it.  Every wait in the
+     * audio probe is bounded, so the shim always reaches that reset. */
+    wdt_disable();
+#endif
     shim_logf("entry: DTB=%x shim=%x size=%x", dtb_address, shim_base, (u64)(_end - _start));
 
     const u8 *dtb = (const u8 *)dtb_address;

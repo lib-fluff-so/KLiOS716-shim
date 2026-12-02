@@ -48,6 +48,15 @@ ifdef WDT_TIMEOUT_AT_HANDOFF
 CFLAGS += -DWDT_TIMEOUT_AT_HANDOFF=$(WDT_TIMEOUT_AT_HANDOFF)
 endif
 
+# The objects below only list sources as prerequisites, so changing a knob
+# (AUDIO_CODEC=0, AUDIO_TONE_HOLD_MS=15000, ...) used to be silently ignored:
+# make said "Nothing to be done" and the harness flashed the previous image.
+# The stamp holds the exact CFLAGS of the last build and is rebuilt (and so
+# forces every object to rebuild) whenever they differ.
+$(OUT)/.cflags: FORCE | $(OUT)
+	@echo '$(CFLAGS)' | cmp -s - $@ || echo '$(CFLAGS)' > $@
+FORCE:
+
 ifeq ($(XNU_PAYLOAD),1)
 $(OUT)/ramdisk.cpio: $(OUT)/xnu_payload.bin tools/mkramdisk.py | $(OUT)
 	python3 tools/mkramdisk.py $@ $(OUT)/xnu_payload.bin --xnu
@@ -80,6 +89,10 @@ $(OUT)/payload.bin: $(OUT)/payload.elf
 endif
 
 all: $(OUT)/shim_b.img $(OUT)/shim_raw_b.img
+
+$(OUT)/start.o $(OUT)/vectors.o $(OUT)/handoff.o $(OUT)/main.o \
+$(OUT)/dtbuild.o $(OUT)/fdt.o $(OUT)/gpu.o $(OUT)/audio.o $(OUT)/console.o \
+$(OUT)/memmap.o $(OUT)/loader.o $(OUT)/xnu_payload.o: $(OUT)/.cflags
 
 $(OUT)/start.o: src/start.S | $(OUT)
 	$(CC) $(CFLAGS) -c $< -o $@

@@ -63,7 +63,12 @@ typedef unsigned long u64;
 #define PWRAP_FSM_MASK    0x7u
 #define PWRAP_FSM_IDLE    0x0u
 #define PWRAP_FSM_VLDCLR  0x6u
-#define PWRAP_SPINS       400000u
+/* 20000 spins x 10 us = 200 ms: a PMIC transaction is microseconds, so a wait
+ * this long means the wrapper stopped answering.  Bounded on purpose -- an
+ * unbounded wait (or 400000 spins x 10 us = 4 s per op, as it used to be) turns
+ * a dead wrapper into minutes of hang and the watchdog resets the SoC before
+ * the shim can PSCI-reset, which loses the ramoops log. */
+#define PWRAP_SPINS       20000u
 
 /* PMIC registers, from the MT6358/MT6366 register maps. */
 #define PMIC_READ_TEST       0x040eu   /* 0x5aa5 when the PMIC answers */
@@ -279,8 +284,14 @@ static void udelay(u32 us)
 
 static u64 pwrap_base;
 
+/* Set once the wrapper misses a state: from then on every transaction fails at
+ * once instead of burning another 200 ms.  The audio probe runs before the
+ * handoff, so its total time has to stay bounded no matter what the PMIC does. */
+static int pwrap_dead;
+
 static int pwrap_wait(u32 state)
 {
+    if (pwrap_dead) return -1;
     for (u32 i = 0; i < PWRAP_SPINS; i++) {
         u32 fsm = (rd32(pwrap_base + PWRAP_FSM) >> 1) & PWRAP_FSM_MASK;
         if (fsm == state) return 0;
@@ -289,6 +300,9 @@ static int pwrap_wait(u32 state)
         }
         udelay(10);
     }
+    pwrap_dead = 1;
+    shim_logf("AUDIO: pwrap stopped answering (state %x); the rest of the codec sequence is skipped",
+              (u64)state);
     return -1;
 }
 
