@@ -15,6 +15,10 @@ AUDIO_BRINGUP ?= 1
 # measured, so audio_power_on() powers the domain and this reads the AFE only
 # after the done-bit acked (see AUDIO.md).
 AUDIO_AFE_READ ?= 1
+# Step 3 (AUDIO.md §8.1): fill the AFE SRAM ring and run a 1 kHz sine through DL3.
+AUDIO_TONE ?= 0
+# how long the step-3 tone is held after it starts, so it can be heard
+AUDIO_TONE_HOLD_MS ?= 0
 PANEL_DEMO ?= 0
 PANEL_HOLD ?= 1
 XNU_PAYLOAD ?= 0
@@ -29,7 +33,8 @@ D22AP_ADT ?= research/ipsw-x/d22ap.adt
 CFLAGS += -DRAMOOPS_LOG=$(RAMOOPS_LOG) -DXNU_PAYLOAD=$(XNU_PAYLOAD) \
           -DPSCI_RESET_TIMER=$(PSCI_RESET_TIMER) \
           -DGPU_BRINGUP=$(GPU_BRINGUP) -DAUDIO_BRINGUP=$(AUDIO_BRINGUP) \
-          -DAUDIO_AFE_READ=$(AUDIO_AFE_READ) \
+          -DAUDIO_AFE_READ=$(AUDIO_AFE_READ) -DAUDIO_TONE=$(AUDIO_TONE) \
+          -DAUDIO_TONE_HOLD_MS=$(AUDIO_TONE_HOLD_MS) \
           -DPANEL_DEMO=$(PANEL_DEMO) \
           -DPANEL_HOLD=$(PANEL_HOLD) -DDT_BUILD=$(DT_BUILD)
 ifdef WDT_DISABLE_AT_HANDOFF

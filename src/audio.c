@@ -120,6 +120,44 @@ typedef unsigned long u64;
 #define AFE_CKG0_NLE_BIT     28u
 #define AFE_CKG1_I2S1_BIT    4u
 
+/* ---- Step 3 (AUDIO.md §8.1): AFE DL3, the memory-interface ring ----------
+ * The map is MT8192's, the one the A22 port ran; the phone's own AFE dump taken
+ * in Android with the AUDIO domain on (ring-audiotest/spm/afe_on.txt) agrees
+ * with it at every offset used here: +0x84 DL3_CON0 = 0x00313020, +0x9c
+ * DL3_END = 0xf, +0x108 ADDA_DL_SRC2_CON0 = 0x0f000000, +0x124
+ * ADDA_UL_DL_CON0 = 0x70006000, +0x3b4 IRQ_MCU_EN = 0xffffffff.
+ * The ring is the AFE's own SRAM at 0x11212000, which Android hands to DL3.
+ * Nothing here touches the codec or the amplifiers: it only proves that the
+ * memory interface reads the ring, by DL3_CUR moving.
+ */
+#define AFE_SRAM_PHYS        0x11212000UL
+/* 32768 B, the value Android itself runs DL3 with: playing a track, its
+ * AFE_DL3_END reads 0x11219fff (afe_play1.txt), i.e. base + 0x8000 - 1. The A22
+ * reference used 32640 (170 whole 48-frame periods); a memif END that is not the
+ * real end of the ring is the kind of thing that keeps it from starting. */
+#define AFE_RING_BYTES       32768u    /* 8192 frames of S16 stereo */
+#define AFE_DAC_CON0         0x10u
+/* AFE_AGENT_ON: one ON bit per agent. Bit 6 is DL3_ON (mt6789-reg.h, "AFE_AGENT_ON"
+ * block), i.e. the enable of this very memif. Android playing a track reads 0x40
+ * there; this shim read 0. */
+#define AFE_AGENT_ON         0x1b00u
+#define AFE_AGENT_ON_DL3_BIT 6u
+#define AFE_CONN3            0x2cu
+#define AFE_CONN4            0x30u
+#define AFE_DL3_CON0         0x84u
+#define AFE_DL3_BASE_MSB     0x88u
+#define AFE_DL3_BASE         0x8cu
+#define AFE_DL3_CUR          0x94u
+#define AFE_DL3_END          0x9cu
+#define AFE_ADDA_DL_SRC2_CON0   0x108u
+#define AFE_ADDA_DL_SRC2_CON1   0x10cu
+#define AFE_ADDA_UL_DL_CON0     0x124u
+#define AFE_ADDA_PREDIS_CON0    0x260u
+#define AFE_ADDA_PREDIS_CON1    0x264u
+#define AFE_ADDA_DL_SDM_DCCOMP_CON     0xc50u
+#define AFE_ADDA_DL_SDM_AUTO_RESET_CON 0xc74u
+#define AFE_AUD_PAD_TOP      0xe40u
+
 /*
  * SPM power status AND the AUDIO domain control word.  MEASURED on MT6789
  * against Android (2026-11-30, /sys/kernel/debug/regmap/dummy-md_power_o1@10006000):
@@ -408,6 +446,198 @@ static void audio_afe_read(u64 afe)
 }
 #endif
 
+/* How long the tone keeps playing after it starts. The ring loops by itself, so the
+ * AFE keeps reading it for as long as this shim stays alive; a hold is the only way
+ * to hear it, because the shim resets within seconds of getting here. */
+#ifndef AUDIO_TONE_HOLD_MS
+#define AUDIO_TONE_HOLD_MS 0
+#endif
+
+/* ---- Step 3: the DL3 ring and ADDA, the way the A22 port ran it ---------- */
+#if AUDIO_TONE
+/* a 1 kHz sine at 48 kHz: 48 points, about -20 dBFS */
+static const int audio_sine48[48] = {
+    0, 783, 1553, 2298, 3006, 3667, 4271, 4811, 5278, 5667, 5973, 6190,
+    6200, 6190, 5973, 5667, 5278, 4811, 4271, 3667, 3006, 2298, 1553, 783,
+    0, -783, -1553, -2298, -3006, -3667, -4271, -4811, -5278, -5667, -5973, -6190,
+    -6200, -6190, -5973, -5667, -5278, -4811, -4271, -3667, -3006, -2298, -1553, -783
+};
+
+/* MUX_GATE_CLR_SET_UPD (clk-mt6789-topckgen.c): cfg at X, set at X+4, clear at X+8,
+ * update at X+0xc. A cleared bit selects, so this is the only way to change a mux
+ * without read-modify-writing a register whose other fields belong to other clocks. */
+static void topckgen_mux_set(u64 top, u32 cfg, u32 shift, u32 width, u32 value)
+{
+    u32 mask = ((1u << width) - 1u) << shift;
+    u32 v = (value << shift) & mask;
+
+    wr32(top + cfg + 0x8u, mask);
+    if (v)
+        wr32(top + cfg + 0x4u, v);
+    wr32(top + cfg + 0xcu, 1u);
+}
+
+static void audio_tone(u64 afe, u64 top)
+{
+    u32 i, v, c0, c1, c2;
+
+    /* THE AFE'S OWN CLOCK GATES. clk-mt6789-audiosys.c puts afe0 on AUDIO_TOP_CON0
+     * and afe1 on +0x04, and a CLEARED bit ungates. Until this point the shim only
+     * opened the infra gates, so the AFE block itself had no clock: the memory
+     * interface cannot fetch and DL3_CUR cannot move. Android's own dump with the
+     * domain on (ring-audiotest/spm/afe_on.txt) has these bits clear.
+     */
+    shim_logf("AUDIO: AFE AUDIO_TOP_CON0..3 before = %x %x %x %x",
+              (u64)rd32(afe + AFE_CKG0), (u64)rd32(afe + AFE_CKG1),
+              (u64)rd32(afe + 0x08u), (u64)rd32(afe + 0x0cu));
+    v = rd32(afe + AFE_CKG0);
+    v &= ~((1u << AFE_CKG0_AFE_BIT) | (1u << AFE_CKG0_22M_BIT) | (1u << AFE_CKG0_24M_BIT) |
+           (1u << AFE_CKG0_DAC_BIT) | (1u << AFE_CKG0_DAC_PRE_BIT));
+    wr32(afe + AFE_CKG0, v);
+    v = rd32(afe + AFE_CKG1);
+    v &= ~(1u << AFE_CKG1_I2S1_BIT);
+    wr32(afe + AFE_CKG1, v);
+    shim_logf("AUDIO: AFE AUDIO_TOP_CON0..3 after  = %x %x %x %x",
+              (u64)rd32(afe + AFE_CKG0), (u64)rd32(afe + AFE_CKG1),
+              (u64)rd32(afe + 0x08u), (u64)rd32(afe + 0x0cu));
+
+    /* the ring: the same sample in both channels, one 1 kHz period over 48 frames */
+    for (i = 0; i < AFE_RING_BYTES / 4u; i++) {
+        u32 s = (u32)(unsigned short)audio_sine48[i % 48u];
+        wr32(AFE_SRAM_PHYS + 4u * i, (s << 16) | s);
+    }
+    shim_logf("AUDIO: DL3 ring filled (%x words), first word %x",
+              (u64)(AFE_RING_BYTES / 4u), (u64)rd32(AFE_SRAM_PHYS));
+
+    /* ADDA DL: SRC2 at 48 kHz (rate code 8), unmuted, gain 0xf74f; SDM 2nd order */
+    wr32(afe + AFE_ADDA_PREDIS_CON0, 0);
+    wr32(afe + AFE_ADDA_PREDIS_CON1, 0);
+    wr32(afe + AFE_ADDA_DL_SRC2_CON1, 0xf74fu << 16);
+    wr32(afe + AFE_ADDA_DL_SRC2_CON0, (8u << 28) | (3u << 24) | (1u << 12) | (1u << 11) | (1u << 1));
+    wr32(afe + AFE_ADDA_DL_SDM_DCCOMP_CON, 0x0700701du);
+    wr32(afe + 0xc54u, 0x7010u);
+    wr32(afe + AFE_ADDA_DL_SDM_AUTO_RESET_CON, 0x80190000u);
+    wr32(afe + AFE_AUD_PAD_TOP, 0x30);
+
+    /* DL3 memory interface: the ring, S16 stereo, 48 kHz (rate code 10) */
+    wr32(afe + AFE_DL3_BASE_MSB, 0);
+    wr32(afe + AFE_DL3_BASE, (u32)AFE_SRAM_PHYS);
+    wr32(afe + AFE_DL3_END, (u32)(AFE_SRAM_PHYS + AFE_RING_BYTES - 1u));
+    v = rd32(afe + AFE_DL3_CON0);
+    v &= ~((3u << 0) | (1u << 4) | (1u << 8) | (0xfu << 24));
+    v |= (10u << 24);
+    /* bit 0 is DL3's own ON, and Android playing has it set together with the rest
+     * (0x0a313021), not written afterwards. */
+    v |= 1u;
+    wr32(afe + AFE_DL3_CON0, v);
+
+    /* the interconnect: DL3 CH1 -> ADDA_DL_CH1, CH2 -> ADDA_DL_CH2 */
+    wr32(afe + AFE_CONN3, rd32(afe + AFE_CONN3) | (1u << 23));
+    wr32(afe + AFE_CONN4, rd32(afe + AFE_CONN4) | (1u << 24));
+
+    /* THE AGENT BIT. Every DL3 register above can be byte-identical to Android's
+     * while the memif still reads nothing, and that is exactly what happened: a full
+     * 0x0000..0x1b1f diff against afe_play1.txt left AFE_AGENT_ON (0x1b00) as the
+     * only enable-shaped difference -- Android 0x40, this shim 0. Bit 6 of that
+     * register is DL3_ON, the per-memif agent enable.
+     */
+    wr32(afe + AFE_AGENT_ON, rd32(afe + AFE_AGENT_ON) | (1u << AFE_AGENT_ON_DL3_BIT));
+
+    /* run: ADDA first, then the memory interface, then the AFE.
+     * Bit 28 of UL_DL_CON0 is the one bit the whole 0x00..0x1c0 register file
+     * disagreed on: Android reads 0x70006000 idle and 0x70006001 playing, this
+     * shim read 0x60006001, i.e. bit 28 clear (ring-audiotest/spm/afe_play1.txt
+     * against this dump). It is the DL side of the ADDA path being on; with it
+     * clear nothing downstream ever asks the memif for a frame, which is exactly
+     * the shape of DL3_CUR staying at 0 while every other DL3 register matches.
+     */
+    wr32(afe + AFE_ADDA_DL_SRC2_CON0, rd32(afe + AFE_ADDA_DL_SRC2_CON0) | 1u);
+    wr32(afe + AFE_ADDA_UL_DL_CON0,
+         rd32(afe + AFE_ADDA_UL_DL_CON0) | (1u << 28) | 1u);
+    /* AFE ON. Bit 6 was set here too by the first version, but Android playing a
+     * track reads back 0x00000001 from this register (afe_play1.txt), so bit 6 is
+     * not part of a working DL3 and is left alone. */
+    wr32(afe + AFE_DAC_CON0, rd32(afe + AFE_DAC_CON0) | 1u);
+
+    udelay(2000);
+    c0 = rd32(afe + AFE_DL3_CUR);
+    udelay(2000);
+    c1 = rd32(afe + AFE_DL3_CUR);
+    udelay(5000);
+    c2 = rd32(afe + AFE_DL3_CUR);
+    shim_logf("AUDIO: DL3 CON0 %x BASE %x END %x CONN3 %x CONN4 %x SRC2_CON0 %x UL_DL_CON0 %x DAC_CON0 %x",
+              (u64)rd32(afe + AFE_DL3_CON0), (u64)rd32(afe + AFE_DL3_BASE), (u64)rd32(afe + AFE_DL3_END),
+              (u64)rd32(afe + AFE_CONN3), (u64)rd32(afe + AFE_CONN4), (u64)rd32(afe + AFE_ADDA_DL_SRC2_CON0),
+              (u64)rd32(afe + AFE_ADDA_UL_DL_CON0), (u64)rd32(afe + AFE_DAC_CON0));
+    shim_logf("AUDIO: DL3_CUR %x -> %x -> %x (%s)", (u64)c0, (u64)c1, (u64)c2,
+              (c0 != c1 || c1 != c2) ? "MOVING: the memif reads the ring" : "STUCK");
+
+    /* SECOND ATTEMPT, only if the first stayed still: the DL3 memory interface's own
+     * ON bit (bit 0 of DL3_CON0). The A22 reference this sequence came from never set
+     * it, and there is no log anywhere of that port printing MOVING, so it is a
+     * candidate for what is missing rather than a known-good step. The three reads
+     * above are already logged, so one boot tells us which of the two it was.
+     */
+    if (c0 == c1 && c1 == c2) {
+        wr32(afe + AFE_DL3_CON0, rd32(afe + AFE_DL3_CON0) | 1u);
+        udelay(3000);
+        c0 = rd32(afe + AFE_DL3_CUR);
+        udelay(3000);
+        c1 = rd32(afe + AFE_DL3_CUR);
+        shim_logf("AUDIO: DL3_CON0 bit0 set -> CON0 %x CUR %x -> %x (%s)",
+                  (u64)rd32(afe + AFE_DL3_CON0), (u64)c0, (u64)c1,
+                  c0 != c1 ? "MOVING" : "still STUCK");
+    }
+
+    /* THIRD ATTEMPT: the muxes select PLL-derived clocks. audio_sel reads 1
+     * (mainpll_d5_d8), aud_engen1/2 read 3 (apll1_d8 / apll2_d8) and audio_h 3
+     * (apll2), and this shim never enables a PLL: if the parent is off the AFE has
+     * no clock and nothing advances. clk26m is index 0 in every one of those muxes
+     * and is always running, so switching to it is the one experiment that tells a
+     * dead PLL from a dead engine. The engine's own rate stays as programmed; only
+     * the source changes.
+     */
+    if (c0 == c1) {
+        topckgen_mux_set(top, TOPCKG_AUDIO_SEL, 24, 2, 0);
+        topckgen_mux_set(top, TOPCKG_AUD_ENGEN, 0, 2, 0);
+        topckgen_mux_set(top, TOPCKG_AUD_ENGEN, 8, 2, 0);
+        topckgen_mux_set(top, TOPCKG_AUDIO_H, 0, 2, 0);
+        shim_logf("AUDIO: topckgen after clk26m 080=%x 0d0=%x 100=%x",
+                  (u64)rd32(top + TOPCKG_AUDIO_SEL), (u64)rd32(top + TOPCKG_AUD_ENGEN),
+                  (u64)rd32(top + TOPCKG_AUDIO_H));
+        udelay(3000);
+        c0 = rd32(afe + AFE_DL3_CUR);
+        udelay(4000);
+        c1 = rd32(afe + AFE_DL3_CUR);
+        shim_logf("AUDIO: DL3_CUR on clk26m %x -> %x (%s)", (u64)c0, (u64)c1,
+                  c0 != c1 ? "MOVING: the engine was starved of its PLL" : "still STUCK");
+    }
+
+    /* FULL DUMP 0x0000..0x1b1f, eight words a line -- the same register file
+     * Android's own regmap dump covers (afe_play1.txt, 1731 registers). Comparing
+     * all of it at once is what found 0xc50 and AFE_AGENT_ON; a range at a time
+     * only finds what it happens to cover.
+     */
+    for (v = 0; v < 0x1b20u; v += 0x20u) {
+        shim_logf("AUDIO: AFE %x: %x %x %x %x %x %x %x %x", (u64)v,
+                  (u64)rd32(afe + v + 0x00u), (u64)rd32(afe + v + 0x04u),
+                  (u64)rd32(afe + v + 0x08u), (u64)rd32(afe + v + 0x0cu),
+                  (u64)rd32(afe + v + 0x10u), (u64)rd32(afe + v + 0x14u),
+                  (u64)rd32(afe + v + 0x18u), (u64)rd32(afe + v + 0x1cu));
+    }
+
+#if AUDIO_TONE_HOLD_MS
+    /* The ring loops by itself, so the AFE keeps playing for as long as this shim
+     * stays alive. Holding here is the only way to hear the tone: without it the
+     * shim resets a couple of seconds after the tone starts. */
+    shim_logf("AUDIO: holding the tone %x ms", (u64)AUDIO_TONE_HOLD_MS);
+    udelay((u32)AUDIO_TONE_HOLD_MS * 1000u);
+    shim_logf("AUDIO: hold over, DL3_CUR now %x (it kept looping)",
+              (u64)rd32(afe + AFE_DL3_CUR));
+#endif
+}
+#endif
+
 int audio_bringup(const fdt_u8 *dtb, u32 dtb_size)
 {
     struct fdt_view fdt;
@@ -503,6 +733,13 @@ int audio_bringup(const fdt_u8 *dtb, u32 dtb_size)
                   pick(aud_engen1_parents, 4, bits_of(eg, 0, 2)),
                   pick(aud_engen2_parents, 4, bits_of(eg, 8, 2)),
                   pick(audio_h_parents, 4, bits_of(ah, 0, 2)));
+        /* The names above printed empty on 2026-12-02 while every other %s in the same
+         * boot printed (DL3_CUR's "STUCK"), so the strings are not trusted until this
+         * numeric line says which index each mux holds. Offsets: AUDIO.md 4c.
+         */
+        shim_logf("AUDIO: topckgen raw 080=%x 090=%x 0d0=%x 100=%x (audio_sel %x, engen1 %x, engen2 %x)",
+                  (u64)a, (u64)ib, (u64)eg, (u64)ah,
+                  (u64)bits_of(a, 24, 2), (u64)bits_of(eg, 0, 2), (u64)bits_of(eg, 8, 2));
     }
 
     /* ---- Step 1: PMIC/codec identity over pwrap ------------------------ */
@@ -534,6 +771,15 @@ int audio_bringup(const fdt_u8 *dtb, u32 dtb_size)
     }
 #else
     shim_logf("AUDIO: AFE registers NOT read (AUDIO_AFE_READ=0)");
+#endif
+
+    /* ---- Step 3: the DL3 ring, only once the domain really acked -------- */
+#if AUDIO_TONE
+    if (up) {
+        audio_tone(afe_base, top);
+    } else {
+        shim_logf("AUDIO: DL3 tone NOT run (AUDIO domain did not come up)");
+    }
 #endif
 
     {
