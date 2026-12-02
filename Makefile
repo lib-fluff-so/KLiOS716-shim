@@ -17,6 +17,9 @@ AUDIO_BRINGUP ?= 1
 AUDIO_AFE_READ ?= 1
 # Step 3 (AUDIO.md §8.1): fill the AFE SRAM ring and run a 1 kHz sine through DL3.
 AUDIO_TONE ?= 0
+# Step 4 (AUDIO.md §8.4): power the MT6366 codec itself over pwrap (clock
+# buffer, AUDGLB, CLKSQ, NCP, cap-less LDOs, ZCD, LO driver, DAC, MTKAIF).
+AUDIO_CODEC ?= 1
 # how long the step-3 tone is held after it starts, so it can be heard
 AUDIO_TONE_HOLD_MS ?= 0
 PANEL_DEMO ?= 0
@@ -35,6 +38,7 @@ CFLAGS += -DRAMOOPS_LOG=$(RAMOOPS_LOG) -DXNU_PAYLOAD=$(XNU_PAYLOAD) \
           -DGPU_BRINGUP=$(GPU_BRINGUP) -DAUDIO_BRINGUP=$(AUDIO_BRINGUP) \
           -DAUDIO_AFE_READ=$(AUDIO_AFE_READ) -DAUDIO_TONE=$(AUDIO_TONE) \
           -DAUDIO_TONE_HOLD_MS=$(AUDIO_TONE_HOLD_MS) \
+          -DAUDIO_CODEC=$(AUDIO_CODEC) \
           -DPANEL_DEMO=$(PANEL_DEMO) \
           -DPANEL_HOLD=$(PANEL_HOLD) -DDT_BUILD=$(DT_BUILD)
 ifdef WDT_DISABLE_AT_HANDOFF

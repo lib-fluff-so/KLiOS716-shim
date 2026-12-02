@@ -80,6 +80,38 @@ typedef unsigned long u64;
 #define PMIC_AUDIO_DIG_DSN_REV0 0x2282u
 #define PMIC_AFE_UL_DL_CON0  0x2288u   /* bit 0: the codec-side AFE on */
 
+/* Step 4 (AUDIO.md §8.4): every register the codec's own power-up sequence
+ * touches, named as in sound/soc/codecs/mt6358.h. MT6366 is register-compatible
+ * with MT6358, so the sequence is the one mt6358.c runs for LINEOUT. */
+#define PMIC_DCXO_CW14           0x07acu  /* bit 13: audio clock buffer enable */
+#define PMIC_AUDNCP_CLKDIV_CON0  0x223au
+#define PMIC_AUDNCP_CLKDIV_CON1  0x223cu
+#define PMIC_AUDNCP_CLKDIV_CON2  0x223eu
+#define PMIC_AUDNCP_CLKDIV_CON3  0x2240u
+#define PMIC_AUDNCP_CLKDIV_CON4  0x2242u
+#define PMIC_AUDIO_TOP_CON0      0x2292u  /* PDN_AFE/DAC/I2S/PWR_CLK, 0 = all on */
+#define PMIC_AFUNC_AUD_CON0      0x2296u  /* DL scrambler */
+#define PMIC_AFUNC_AUD_CON2      0x229au  /* SDM fifo/clock */
+#define PMIC_AFE_ADDA_MTKAIF_CFG0 0x22b4u /* MTKAIF TX format */
+#define PMIC_AFE_AUD_PAD_TOP     0x22ccu  /* MTKAIF pad TX fifos */
+#define PMIC_AUDENC_ANA_CON6     0x2394u  /* CLKSQ enable + source select */
+#define PMIC_AUDDEC_ANA_CON0     0x2408u  /* HP short-ckt, DAC R power */
+#define PMIC_AUDDEC_ANA_CON2     0x240cu  /* AU_REFN ESD resistance */
+#define PMIC_AUDDEC_ANA_CON6     0x2414u  /* HS short-ckt protection */
+#define PMIC_AUDDEC_ANA_CON7     0x2416u  /* LO short-ckt, bias/core/mux */
+#define PMIC_AUDDEC_ANA_CON9     0x241au  /* CMFB loops, low-noise DAC mode */
+#define PMIC_AUDDEC_ANA_CON10    0x241cu  /* CMFB resistor bulk / cap size */
+#define PMIC_AUDDEC_ANA_CON11    0x241eu  /* ZCD device mux + bias currents */
+#define PMIC_AUDDEC_ANA_CON12    0x2420u  /* IBIST / bias optimisation */
+#define PMIC_AUDDEC_ANA_CON13    0x2422u  /* bit 4 AUDGLB (0 = on), bit 0 AUD_CLK */
+#define PMIC_AUDDEC_ANA_CON14    0x2424u  /* cap-less LDOs, 0x1055 */
+#define PMIC_AUDDEC_ANA_CON15    0x2426u  /* NV regulator, 1 = on */
+#define PMIC_ZCD_CON0            0x2488u  /* zero-cross detect timing */
+#define PMIC_ZCD_CON1            0x248au  /* LO gain, 0 dB = 0x0408 */
+
+#define AUDIO_ZCD_LO_EN          0x010bu  /* zcd_enable(DEVICE_LO) result */
+#define AUDIO_LO_GAIN_0DB        0x0408u  /* DL_GAIN_0DB_REG */
+
 #define AMP_I2C_BUS8_BASE    0x11eb2000UL   /* /soc/i2c@11eb2000, addresses 0x58/0x59 */
 #define AMP_I2C_ADDR_0       0x58u
 #define AMP_I2C_ADDR_1       0x59u
@@ -309,6 +341,62 @@ static void say_pmic(const char *name, u32 reg)
     } else {
         shim_logf("AUDIO: PMIC %s (%x) = ? (pwrap did not answer)", name, (u64)reg);
     }
+}
+
+/*
+ * One PMIC register write through pwrap. Same protocol as gpu.c and the
+ * kernel's redwood_kl7_pwrap.c: bit 29 in CMD marks a write, WDATA carries the
+ * value, and the wrapper is idle again when the transaction is done.
+ */
+static __attribute__((unused)) int pwrap_write16(u32 reg, u32 value)
+{
+    if (pwrap_wait(PWRAP_FSM_IDLE)) return -1;
+    *(volatile u32 *)(pwrap_base + PWRAP_WDATA) = value & 0xffffu;
+    *(volatile u32 *)(pwrap_base + PWRAP_CMD) = (1u << 29) | (reg & 0xffffu);
+    if (pwrap_wait(PWRAP_FSM_IDLE)) return -2;
+    return 0;
+}
+
+/* Write one codec register and log it; a failed write is said out loud. */
+static __attribute__((unused)) void pmic_wr(const char *name, u32 reg, u32 value)
+{
+    int rc = pwrap_write16(reg, value);
+    if (rc == 0) {
+        shim_logf("AUDIO: PMIC write %s (%x) = %x", name, (u64)reg, (u64)value);
+    } else {
+        shim_logf("AUDIO: PMIC write %s (%x) = %x FAILED (%d)", name, (u64)reg,
+                  (u64)value, (u64)(-rc));
+    }
+}
+
+/* Read-modify-write of the named bits; logs old -> new. */
+static __attribute__((unused)) void pmic_rmw(const char *name, u32 reg, u32 mask, u32 value)
+{
+    u32 old = 0, nv;
+    if (pwrap_read16(reg, &old) != 0) {
+        shim_logf("AUDIO: PMIC rmw %s (%x): read failed", name, (u64)reg);
+        return;
+    }
+    nv = (old & ~mask) | (value & mask);
+    if (pwrap_write16(reg, nv) != 0) {
+        shim_logf("AUDIO: PMIC rmw %s (%x) = %x FAILED (was %x)", name, (u64)reg,
+                  (u64)nv, (u64)old);
+    } else {
+        shim_logf("AUDIO: PMIC rmw %s (%x) %x -> %x", name, (u64)reg, (u64)old, (u64)nv);
+    }
+}
+
+/* One line of eight codec registers, the same shape as the AFE dump. */
+static __attribute__((unused)) void codec_dump_line(u32 base)
+{
+    u32 v[8];
+    for (u32 i = 0; i < 8u; i++) {
+        v[i] = 0;
+        if (pwrap_read16(base + i * 2u, &v[i]) != 0) v[i] = 0xffffffffu;
+    }
+    shim_logf("AUDIO: CODEC %x: %x %x %x %x %x %x %x %x", (u64)base,
+              (u64)v[0], (u64)v[1], (u64)v[2], (u64)v[3],
+              (u64)v[4], (u64)v[5], (u64)v[6], (u64)v[7]);
 }
 
 /*
@@ -638,6 +726,89 @@ static void audio_tone(u64 afe, u64 top)
 }
 #endif
 
+/*
+ * ============================================================================
+ * Step 4: the MT6366 codec itself. Everything above only ever READ it.
+ *
+ * The 1 kHz tone of step 3 is audible on this phone only because the PMIC and
+ * the AW87xxx amps still hold Android's configuration across a warm reset; a
+ * cold boot has none of it. So the shim must program the codec the way
+ * sound/soc/codecs/mt6358.c does for LINEOUT (MT6366 is register-compatible):
+ *
+ *   analog  : clock buffer (DCXO_CW14[13]), AUDGLB (AUDDEC_ANA_CON13[4]=0),
+ *             CLKSQ (AUDENC_ANA_CON6[0]=1), clock gates (AUD_TOP_CKPDN_CON0),
+ *             NCP 604 kHz, cap-less LDOs, ZCD, LO driver bias/core, DAC R.
+ *   digital : AFE_ON (AFE_UL_DL_CON0[0]), SDM fifo + DL scrambler
+ *             (AFUNC_AUD_CON0/2), MTKAIF protocol 1 (CFG0 = 0, pad TX fifo on).
+ *
+ * The order is the driver's: mt6358_codec_init_reg -> DAPM supplies ->
+ * mt_lo_event(PRE_PMU) -> mt_aif_in_event/mt_sgen_event -> mtkaif_tx_enable.
+ * ============================================================================
+ */
+#if AUDIO_CODEC
+static void audio_codec_on(void)
+{
+    /* --- init_reg: clock buffer and the short-circuit protections off ---- */
+    pmic_rmw("DCXO_CW14 clk-buf", PMIC_DCXO_CW14, 1u << 13, 1u << 13);
+    pmic_rmw("AUDDEC_ANA_CON0 hp-sc", PMIC_AUDDEC_ANA_CON0, 3u << 12, 3u << 12);
+    pmic_rmw("AUDDEC_ANA_CON6 hs-sc", PMIC_AUDDEC_ANA_CON6, 1u << 4, 1u << 4);
+    pmic_rmw("AUDDEC_ANA_CON7 lo-sc", PMIC_AUDDEC_ANA_CON7, 1u << 4, 1u << 4);
+
+    /* --- DAPM supplies: AUDGLB, CLKSQ, and the clock gates --------------- */
+    pmic_rmw("AUDDEC_ANA_CON13 audglb", PMIC_AUDDEC_ANA_CON13, 1u << 4, 0u);
+    pmic_rmw("AUDENC_ANA_CON6 clksq-sel", PMIC_AUDENC_ANA_CON6, 1u << 1, 0u);
+    pmic_rmw("AUDENC_ANA_CON6 clksq-on", PMIC_AUDENC_ANA_CON6, 1u, 1u);
+    /* bits 6 (AUDNCP), 5 (ZCD13M), 2 (AUDIF), 1 (AUD_CK): clear = running */
+    pmic_rmw("AUD_TOP_CKPDN_CON0", PMIC_AUD_TOP_CKPDN, 0x66u, 0x00u);
+
+    /* --- mt_lo_event PRE_PMU: NCP, cap-less LDOs, ZCD, LO driver -------- */
+    pmic_wr("AUDNCP_CLKDIV_CON1", PMIC_AUDNCP_CLKDIV_CON1, 0x0001u);
+    pmic_wr("AUDNCP_CLKDIV_CON2", PMIC_AUDNCP_CLKDIV_CON2, 0x002cu);   /* 26M/43 = 604k */
+    pmic_wr("AUDNCP_CLKDIV_CON0", PMIC_AUDNCP_CLKDIV_CON0, 0x0001u);   /* toggle divcks */
+    pmic_wr("AUDNCP_CLKDIV_CON4", PMIC_AUDNCP_CLKDIV_CON4, 0x0003u);   /* 100 us soft start */
+    pmic_wr("AUDNCP_CLKDIV_CON3", PMIC_AUDNCP_CLKDIV_CON3, 0x0000u);   /* NCP on */
+    udelay(300);
+    pmic_wr("AUDDEC_ANA_CON2 esd", PMIC_AUDDEC_ANA_CON2, 0x4000u);
+    pmic_rmw("AUDDEC_ANA_CON14 ldo", PMIC_AUDDEC_ANA_CON14, 0x1055u, 0x1055u);
+    pmic_wr("AUDDEC_ANA_CON15 nv", PMIC_AUDDEC_ANA_CON15, 0x0001u);
+    udelay(150);
+
+    pmic_rmw("AUDDEC_ANA_CON11 zcd-mux", PMIC_AUDDEC_ANA_CON11, 0x7u, 0x0u);
+    pmic_wr("ZCD_CON0", PMIC_ZCD_CON0, AUDIO_ZCD_LO_EN);
+    pmic_wr("ZCD_CON1 gain", PMIC_ZCD_CON1, AUDIO_LO_GAIN_0DB);
+    pmic_wr("AUDDEC_ANA_CON12 ibist", PMIC_AUDDEC_ANA_CON12, 0x0055u);
+    pmic_rmw("AUDDEC_ANA_CON11 bias", PMIC_AUDDEC_ANA_CON11, 0xff80u, 0x4900u);
+    pmic_rmw("AUDDEC_ANA_CON7 stb", PMIC_AUDDEC_ANA_CON7, 1u << 8, 1u << 8);
+    pmic_wr("AUDDEC_ANA_CON9 cmfb", PMIC_AUDDEC_ANA_CON9, 0x0000u);
+    pmic_wr("AUDDEC_ANA_CON10 bulk", PMIC_AUDDEC_ANA_CON10, 0x0000u);
+    pmic_rmw("AUDDEC_ANA_CON7 bias-on", PMIC_AUDDEC_ANA_CON7, 1u << 1, 1u << 1);
+    pmic_rmw("AUDDEC_ANA_CON7 core-on", PMIC_AUDDEC_ANA_CON7, 1u, 1u);
+    pmic_rmw("AUDDEC_ANA_CON13 aud-clk", PMIC_AUDDEC_ANA_CON13, 1u, 1u);
+    pmic_rmw("AUDDEC_ANA_CON0 dac-r", PMIC_AUDDEC_ANA_CON0, 0x0006u, 0x0006u);
+    pmic_wr("AUDDEC_ANA_CON9 lownoise", PMIC_AUDDEC_ANA_CON9, 0x0001u);
+    pmic_rmw("AUDDEC_ANA_CON7 lo-mux", PMIC_AUDDEC_ANA_CON7, 3u << 2, 1u << 2);
+
+    /* --- digital: AFE on, SDM/scrambler, MTKAIF protocol 1 --------------- */
+    pmic_wr("AUDIO_TOP_CON0", PMIC_AUDIO_TOP_CON0, 0x0000u);
+    pmic_rmw("AFE_UL_DL_CON0 afe-on", PMIC_AFE_UL_DL_CON0, 1u, 1u);
+    pmic_wr("AFUNC_AUD_CON2 fifo", PMIC_AFUNC_AUD_CON2, 0x0006u);
+    pmic_wr("AFUNC_AUD_CON0 scrambler", PMIC_AFUNC_AUD_CON0, 0xcba1u);
+    pmic_wr("AFUNC_AUD_CON2 sdm-on", PMIC_AFUNC_AUD_CON2, 0x0003u);
+    pmic_wr("AFUNC_AUD_CON2 fifo-en", PMIC_AFUNC_AUD_CON2, 0x000bu);
+    pmic_wr("AFE_ADDA_MTKAIF_CFG0", PMIC_AFE_ADDA_MTKAIF_CFG0, 0x0000u);
+    pmic_rmw("AFE_AUD_PAD_TOP tx-fifo", PMIC_AFE_AUD_PAD_TOP, 0xff00u, 0x3100u);
+
+    /* What matters after the sequence, read back in the same ring. */
+    say_pmic("AUD_TOP_CKPDN_CON0", PMIC_AUD_TOP_CKPDN);
+    say_pmic("AUDIO_TOP_CON0", PMIC_AUDIO_TOP_CON0);
+    say_pmic("AFE_UL_DL_CON0", PMIC_AFE_UL_DL_CON0);
+    say_pmic("AUDDEC_ANA_CON13", PMIC_AUDDEC_ANA_CON13);
+    say_pmic("AUDDEC_ANA_CON7", PMIC_AUDDEC_ANA_CON7);
+    say_pmic("ZCD_CON1", PMIC_ZCD_CON1);
+    say_pmic("AFE_AUD_PAD_TOP", PMIC_AFE_AUD_PAD_TOP);
+}
+#endif
+
 int audio_bringup(const fdt_u8 *dtb, u32 dtb_size)
 {
     struct fdt_view fdt;
@@ -761,6 +932,22 @@ int audio_bringup(const fdt_u8 *dtb, u32 dtb_size)
     } else {
         shim_logf("AUDIO: pwrap read test failed (value %x), codec not read", (u64)test);
     }
+
+    /* ---- Step 4: MT6366 codec power-up over pwrap ----------------------- */
+#if AUDIO_CODEC
+    if (test == 0x5aa5u) {
+        audio_codec_on();
+        /* The whole codec block, so the next Android dump can be diffed
+         * against it the same way afe_play1.txt diffs the AFE. */
+        for (u32 r = 0x2200u; r < 0x2500u; r += 0x20u) {
+            codec_dump_line(r);
+        }
+    } else {
+        shim_logf("AUDIO: codec power-up skipped (pwrap did not answer)");
+    }
+#else
+    shim_logf("AUDIO: codec power-up disabled (AUDIO_CODEC=0)");
+#endif
 
     /* ---- the AFE's own registers: only once the domain really acked ----- */
 #if AUDIO_AFE_READ
