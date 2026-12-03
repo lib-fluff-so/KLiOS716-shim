@@ -31,7 +31,7 @@ XNU_PAYLOAD ?= 0
 PSCI_RESET_TIMER ?= 0
 XNU_KERNEL ?=
 XNU_RAMDISK ?=
-XNU_CMDLINE ?= debug=0xc serial=3 keepsyms=1 kl7ufs=1 launchd_unsecure_cache=1 ufsrw=1 kl7log=1 kl7logsecs=2 ustacks=PosterBoard ustacks_at=40 ustacks_ms=20000 ustacks_count=20 ustacks_tname=*
+XNU_CMDLINE ?= debug=0xc serial=3 keepsyms=1 kl7ufs=1 launchd_unsecure_cache=1 ufsrw=1 var_store=1 kl7log=1 kl7logsecs=2 ustacks=SpringBoard,backboardd,lsd,iconservicesagen,PosterBoard,cfprefsd,installd ustacks_at=40 ustacks_ms=20000 ustacks_count=20 ustacks_tname=*
 XNU_DRAM ?= 0x140000000,0xffeff000
 DT_BUILD ?= 1
 D22AP_ADT ?= research/ipsw-x/d22ap.adt
